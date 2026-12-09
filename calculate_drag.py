@@ -52,7 +52,6 @@ def drag_acceleration(position, velocity, atmopsheric_density):
 
     '''
     Calculate Drag acceleration (vector)
-
     '''
     
     v_rel = relative_velocity(position, velocity)
