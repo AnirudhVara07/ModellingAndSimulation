@@ -1,15 +1,13 @@
 import numpy as np
 
+class CHAMP:
+    CAX = 0.7425 # Front cross sectional area
+    CAY = 3.1203 # Side cross sectional area
+    C_D = 2.2 # Drag Co-efficent
+    MASS = 520 
+
 # Earth rotation vector
-
 W_E = np.array([0,0,7.292115 * 10**-5]) # https://redconv.obspm.fr/content/tn36.pdf
-
-# For champ satellite
-
-CHAMP_CAX = 0.7425 # Front cross sectional area
-CHAMP_CAY = 3.1203 # Side cross sectional area
-CHAMP_C_D = 2.2 # Drag Co-efficent
-CHAMP_MASS = 520 
 
 # Using position and velocity data from CHAMP dataset
 
@@ -44,7 +42,7 @@ def effective_area(position, velocity, v_rel):
     alpha = np.arctan2(abs(v_rel_y), v_rel_x)
 
     # Effective cross sectional area
-    e_area = CHAMP_CAX*np.cos(alpha) + CHAMP_CAY*np.sin(alpha)
+    e_area = CHAMP.CAX*np.cos(alpha) + CHAMP.CAY*np.sin(alpha)
     return e_area
 
 
@@ -57,6 +55,6 @@ def drag_acceleration(position, velocity, atmopsheric_density):
     v_rel = relative_velocity(position, velocity)
     c_area = effective_area(position, velocity, v_rel)
     
-    a_drag = -1 * ((CHAMP_C_D * c_area) / (2*CHAMP_MASS)) * atmopsheric_density * np.linalg.norm(v_rel) * v_rel
+    a_drag = -1 * ((CHAMP.C_D * c_area) / (2*CHAMP.MASS)) * atmopsheric_density * np.linalg.norm(v_rel) * v_rel
     return a_drag
 
