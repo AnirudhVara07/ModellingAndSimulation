@@ -1,5 +1,4 @@
 import numpy as np
-import pandas as pd
 
 # Earth rotation vector
 
@@ -51,6 +50,10 @@ def effective_area(position, velocity, v_rel):
 
 def drag_acceleration(position, velocity, atmopsheric_density):
 
+    '''
+    Calculate Drag acceleration (vector)
+
+    '''
     
     v_rel = relative_velocity(position, velocity)
     c_area = effective_area(position, velocity, v_rel)
