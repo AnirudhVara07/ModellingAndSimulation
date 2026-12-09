@@ -1,6 +1,5 @@
 import numpy as np
 import pandas as pd
-from calculate_drag import *
 from scipy.integrate import odeint
 import matplotlib.pyplot as plt
 from calculate_drag import drag_acceleration, CHAMP_C_D, EARTH_MASS
