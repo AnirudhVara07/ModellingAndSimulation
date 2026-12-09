@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.integrate import solve_ivp
 
-from calculate_density import atmospheric_density
+from density_model import atmospheric_density
 from calculate_drag import drag_acceleration
 
 EARTH_RADIUS = 6_371_000.0     # m
