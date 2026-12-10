@@ -1,4 +1,3 @@
-
 import numpy as np
 import matplotlib.pyplot as plt
 from datetime import datetime, timedelta
@@ -335,9 +334,25 @@ def geomagnetic_factor(
 
     return factor
 
+# ============================================================
+# 12. CALCULATE DAY OF YEAR
+# ============================================================
+
+def calculate_day_of_year(current_date):
+
+    day = current_date.timetuple().tm_yday
+
+    fractional_day = (
+        current_date.hour * 3600
+        + current_date.minute * 60
+        + current_date.second
+        + current_date.microsecond / 1e6
+    ) / 86400
+
+    return day + fractional_day
 
 # ============================================================
-# 11. CALCULATE DENSITY USING ONE COEFFICIENT SET
+# 12. CALCULATE DENSITY USING ONE COEFFICIENT SET
 # ============================================================
 
 def density_for_period(
@@ -395,7 +410,7 @@ def density_for_period(
 
 
 # ============================================================
-# 12. COMPLETE ATMOSPHERIC DENSITY MODEL
+# 13. COMPLETE ATMOSPHERIC DENSITY MODEL
 # ============================================================
 
 def atmospheric_density(
@@ -434,7 +449,7 @@ def atmospheric_density(
         raise ValueError("Invalid geographic latitude")
 
     # Calculate day of year
-    day_of_year = current_date.timetuple().tm_yday
+    day_of_year = calculate_day_of_year(current_date)
 
     # Calculate solar activity index
     P10_7 = calculate_solar_flux(
@@ -486,84 +501,3 @@ def atmospheric_density(
         density *= 1.267
 
     return float(density)
-
-
-# ============================================================
-# 13. EXAMPLE 1: DENSITY AT A SINGLE INSTANT
-# ============================================================
-
-if __name__ == "__main__":
-
-    density = atmospheric_density(
-        altitude=310_000,
-        current_date=datetime(2003, 10, 29),
-        daily_solar_flux=200,
-        average_solar_flux=150,
-        magnetic_local_time=14,
-        latitude=30,
-        longitude=45,
-        merging_electric_field=5.0
-    )
-
-    print(f"Atmospheric density: {density:.6e} kg/m^3")
-
-
-    # ========================================================
-    # 14. EXAMPLE 2: ATMOSPHERIC DENSITY OVER TIME
-    # ========================================================
-
-    start_date = datetime(2003, 10, 27)
-
-    # Illustrative data, not actual historical observations
-    daily_solar_flux = [150, 160, 220, 210, 180]
-    average_solar_flux = [145, 146, 147, 148, 149]
-
-    merging_electric_field = [
-        1.0, 2.0, 8.0, 5.0, 2.0
-    ]
-
-    altitude = 310_000
-
-    dates = []
-    density_history = []
-
-    for i in range(len(daily_solar_flux)):
-
-        current_date = start_date + timedelta(days=i)
-
-        density = atmospheric_density(
-            altitude=altitude,
-            current_date=current_date,
-            daily_solar_flux=daily_solar_flux[i],
-            average_solar_flux=average_solar_flux[i],
-            magnetic_local_time=14,
-            latitude=30,
-            longitude=45,
-            merging_electric_field=merging_electric_field[i]
-        )
-
-        dates.append(current_date)
-        density_history.append(density)
-
-        print(
-            f"{current_date.date()} | "
-            f"Density: {density:.6e} kg/m^3"
-        )
-
-    # Plot atmospheric density over time
-    plt.figure(figsize=(10, 5))
-
-    plt.plot(
-        dates,
-        density_history,
-        marker="o"
-    )
-
-    plt.xlabel("Date")
-    plt.ylabel("Atmospheric density (kg/m^3)")
-    plt.title("Atmospheric density at 310 km")
-
-    plt.grid(True)
-    plt.xticks(rotation=30)
-    plt.tight_layout()
-    plt.show()
