@@ -30,10 +30,45 @@ def solve_altitude(data):
     times = (data["timestamp"] - start_time).dt.total_seconds().to_numpy()
     densities = data["predicted_density"].to_numpy()
 
+
+
+
+    def SDE(time, tau, sigma, initial_error=0.0, seed=None):
+        if tau <= 0 or sigma < 0:
+            raise ValueError("tau must be positive and sigma non-negative")
+
+
+        rng = np.random.default_rng(seed)
+        dt = np.diff(time, prepend=time[0])
+
+
+        epsilon = np.zeros_like(time, dtype=float)
+        epsilon[0] = initial_error
+
+
+        for i in range(1, len(time)):
+            dW = rng.normal(0.0, np.sqrt(dt[i]))
+            epsilon[i] = ( epsilon[i - 1] - (epsilon[i - 1] / tau) * dt[i] + sigma * np.sqrt(2 / tau) * dW )
+        return epsilon
+
+
+
+    epsilon = SDE(
+        times,
+        tau=300,
+        sigma=0.05,
+        initial_error=0.0,
+        seed=42
+    )
+
+    density_perturbed = densities * np.exp(epsilon)
+
+
+
     def dhdt(t, state):
 
         h = state[0]
-        rho = np.interp(t, times, densities)
+        rho = np.interp(t, times, density_perturbed)
         rate = (-(CHAMP_C_D * CHAMP_AREA / CHAMP_MASS) * rho * np.sqrt(EARTH_MU * (EARTH_RADIUS + h)))
 
         return [rate]
