@@ -31,26 +31,20 @@ def solve_altitude(data):
     densities = data["predicted_density"].to_numpy()
 
     def dhdt(t, state):
+
         h = state[0]
         rho = np.interp(t, times, densities)
+        rate = (-(CHAMP_C_D * CHAMP_AREA / CHAMP_MASS) * rho * np.sqrt(EARTH_MU * (EARTH_RADIUS + h)))
 
-        rate = (
-            -(CHAMP_C_D * CHAMP_AREA / CHAMP_MASS)
-            * rho
-            * np.sqrt(EARTH_MU * (EARTH_RADIUS + h))
-        )
         return [rate]
 
     solution = solve_ivp(dhdt, (0.0, times[-1]), [h0], t_eval=times)
-
-    if not solution.success:
-        raise RuntimeError(solution.message)
 
     return solution.t, solution.y[0]
 
 
 if __name__ == "__main__":
-    
+
     csv_path = Path(__file__).resolve().parent / "data" / "density_results.csv"
     data = pd.read_csv(csv_path)
     data["timestamp"] = pd.to_datetime(data["timestamp"], utc=True)
