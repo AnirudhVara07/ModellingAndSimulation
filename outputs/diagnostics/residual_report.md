@@ -1,7 +1,7 @@
 # Residual Error Diagnostics Report (CH-Therm-2018 vs CHAMP)
 
 ## 1. Dataset & Baseline Summary
-- **Input file**: `F:\modelling and sim\density_results.csv`
+- **Input file**: `outputs/density_results.csv`
 - **Time span**: `2002-05-01 00:00:00` to `2009-07-31 23:30:00`
 - **Rows analyzed**: `118,263` (from `118,701`; altitude filter removed `0`; |% error| > 150% excluded `438`)
 - **Mean % error**: `-6.71%` | **Median % error**: `-10.29%` | **Std**: `28.99%` | **MAPE**: `23.43%`

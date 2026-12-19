@@ -1,59 +1,56 @@
-﻿# Modelling and Simulation
+# CHAMP satellite modelling and simulation
 
-**Aryan, Joe & Sunny** are modelling how thermospheric density and atmospheric drag affect CHAMP's altitude and orbital motion.
+Aryan, Joe & Sunny
 
-The project separates data preparation, modelling, and visualization, with `main.py` orchestrating everything:
+This project compares CH-Therm-2018 neutral density, atmospheric drag and orbital altitude with CHAMP observations. The processed mission data is included. See [REVIEW.md](REVIEW.md) for file moves, verification and modelling questions.
 
-- `main.py` runs the full pipeline end-to-end (extracts CHAMP + NASA OMNI2 data if needed, runs the CH-Therm-2018 density model, computes atmospheric drag acceleration and orbital altitude decay, saves `density_results.csv`, and launches the Satellite Data Explorer).
-- `champ_data_processing.py` contains reusable CHAMP extraction, SP3/TND merging, and readable CSV helpers. It does not use Streamlit.
-- `density_model.py`, `density_simulation.py`, `calculate_drag.py`, and `altitude_decay.py` implement the thermospheric density, drag acceleration, and stochastic orbital altitude decay models.
-- `streamlit_extract.py` selects a product and date range, calls the processing functions, and downloads or saves a processed CSV.
-- `streamlit_test.py` (Satellite Data Explorer) reads `density_results.csv`, `processed_champ_data.csv`, or `data.csv` to compare our model against CHAMP observations (density, altitude decay, drag acceleration), inspect a 3D orbit, and export filtered CSVs.
+## Run on Windows
 
-## Install
+Unzip the project and open PowerShell in the CHAMP folder containing main.py. These commands use a separate Python 3.12 environment and need no activation script.
 
 ```powershell
-python -m pip install -r requirements_streamlit.txt
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
 ```
 
-## Run everything (`main.py`)
+The console shows stage progress, saves outputs/density_results.csv and opens the explorer. Press Ctrl+C in the terminal to stop Streamlit. The percentages mark stages and do not estimate time remaining.
 
-```powershell
-python main.py
+## Other commands
+
+Use the environment's Python for each command below. On Windows you can substitute .\.venv\Scripts\python.exe for python. On Linux or macOS create a virtual environment with python3.12 -m venv .venv, activate it with source .venv/bin/activate and run python -m pip install -r requirements.txt.
+
+| Command | Purpose |
+|---|---|
+| `python main.py --no-ui` | Run the models and print a summary |
+| `python main.py --no-ui --diagnostics --plots` | Also rebuild the five diagnostic plots, five tables and report, then display the two original Matplotlib plots |
+| `python main.py --help` | See extraction, path, port and stochastic options |
+| `python -m streamlit run explorer.py` | View a saved run, upload a CSV, filter, optimise and export |
+| `python -m champ.diagnostics --help` | Analyse existing results with optional error and altitude filters |
+| `python -m unittest discover -s tests -v` | Check the included full mission and short-window cases |
+
+The optional diagnostics use a spectral search and machine learning and can take longer than the simulation. For the comparison run we set OMP_NUM_THREADS and OPENBLAS_NUM_THREADS to 1. On PowerShell use `$env:OMP_NUM_THREADS="1"` and `$env:OPENBLAS_NUM_THREADS="1"` before launching Python.
+
+## Data and model flow
+
+1. Load data/processed_champ_data.csv. The small data/data.csv file only demonstrates the viewer.
+2. Filter invalid records and evaluate CH-Therm-2018 with both calibration periods and their overlap. Inputs include altitude in metres, UTC, magnetic local time in hours, angles in degrees, F10.7 and its centred 81-day mean in sfu, and the merging field in mV/m.
+3. Compute drag magnitude in m/s² with SP3 positions converted from km to metres and velocities in m/s. With no orbit vectors, this step adds no drag columns.
+4. Integrate the mean altitude twice using predicted and observed density in kg/m³. Apply the original boosts, eccentricity, oblateness and J2 terms. The default log-density noise uses a 300 s correlation time, standard deviation 0.05 and seed 42.
+5. Save all modelled rows. The summary excludes absolute density percentage errors above 150%. Generated outputs are ignored by Git but included in this download.
+
+For a separate run, use `python main.py --no-ui --seed 17 --output outputs/seed17.csv`. The default viewer opens the requested output first. The diagnostics directory is shared across runs. Use `python -m champ.diagnostics --input outputs/seed17.csv --output-dir outputs/seed17` to keep a separate report.
+
+## Optional raw archive
+
+Only extraction requires the separately downloaded archive. Place monthly .nc files under champ_data/TND_IGG_NetCDF/, uncompressed .sp3 files under champ_data/Orbit_SP3_L06/ and yearly omni2_YYYY.dat files under champ_data/space_weather/OMNI2_hourly/. Use `python -m streamlit run catalogue.py` for inventory and previews and `python -m streamlit run extract.py` to choose files or download a processed CSV.
+
+The flags --extract, --start, --end and --cadence trigger extraction and write to the input path. Use a separate input path to protect the included full mission and keep the regression tests reproducible.
+
+```sh
+python main.py --start 2003-10-27 --end 2003-11-02 --input data/window.csv --output outputs/window.csv --no-ui
 ```
 
-Optional arguments:
+The default extraction spans 2002-05-01 to 2009-08-01 at 1,800 seconds. Windows of 14 days or less default to 30 seconds. TND samples are averaged in 30-second bins with a circular longitude mean, then combined with SP3 epochs. OMNI2 supplies solar flux, solar wind speed and IMF By/Bz for the weighted merging field.
 
-- `python main.py --extract` — force fresh extraction of the full usable CHAMP + CH-Therm-2018 mission (`2002-05-01` to `2009-08-01`, 30-minute cadence).
-- `python main.py --start 2003-10-27 --end 2003-11-02` — extract and simulate a specific window (automatically uses full 30-second resolution for spans ≤ 14 days).
-- `python main.py --cadence 900` — override sampling cadence in seconds (e.g. `30`, `900`, `1800`, `3600`).
-- `python main.py --no-ui` — run the full simulation pipeline and save `density_results.csv` without opening Streamlit.
-
-## Extract and merge CHAMP data
-
-Put the downloaded archive in `champ_data/`, beside these scripts. Start the extraction app:
-
-```powershell
-python -m streamlit run streamlit_extract.py
-```
-
-Choose TND, SP3, or combined data, set the date range, and the app automatically uses every source file overlapping the chosen range. The default output fields are selected for you. Keep original resolution or choose a points-per-interval sampling rate in seconds, minutes, hours, days, months, or years. Then download the CSV or save `processed_champ_data.csv` beside the scripts for the viewer.
-
-Extraction groups TND readings into 30-second intervals by averaging the numeric values in each interval. Combined extraction joins each average to the SP3 position and velocity record in the same interval. TND-only extraction uses the same 30-second averages; SP3-only extraction keeps the SP3 30-second records. TND's magnetic local time is included. Daily F10.7 and its centered 81-day average come from NASA OMNI2. The merging electric field is derived from OMNI2's hourly solar-wind speed and GSM IMF By/Bz using the CH-Therm-2018 coupling formula and its preceding 3-hour weighted average. These inputs are joined automatically when the yearly files are present in `champ_data/space_weather/OMNI2_hourly/`. CSV headings are made readable.
-
-The downloaded OMNI2 files cover 2000–2010 and occupy about 30.16 MiB (0.032 GB). NASA OMNI2 source and record-format documentation: https://omniweb.gsfc.nasa.gov/html/ow_data.html and https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/omni2.text. The merging-field equation and averaging method follow Xiong et al. (2018): https://angeo.copernicus.org/articles/36/1141/2018/.
-
-## View processed data
-
-Start the viewer separately:
-
-```powershell
-python -m streamlit run streamlit_test.py
-```
-
-It opens `processed_champ_data.csv` automatically when present, otherwise it uses the included `data.csv` sample. You can also upload another CSV. The viewer provides range filters, interval sampling, selected-reading graphs, statistics, CSV download, and a 3D view when position fields are available.
-
-The raw CHAMP archive is local and is not stored in Git.
-
-
-
+Original project sources include [Xiong et al. (2018)](https://angeo.copernicus.org/articles/36/1141/2018/), [NASA OMNI2](https://omniweb.gsfc.nasa.gov/html/ow_data.html) and the [OMNI2 record format](https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/omni2.text).

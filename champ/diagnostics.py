@@ -18,9 +18,9 @@ remaining model error across six complementary dimensions:
    (permutation importance on held-out data)
 
 Usage:
-    python error_diagnostics.py
-    python error_diagnostics.py --altitude-310-470
-    python error_diagnostics.py --input density_results.csv --output-dir diagnostics_output
+    python -m champ.diagnostics
+    python -m champ.diagnostics --altitude-310-470
+    python -m champ.diagnostics --input outputs/density_results.csv --output-dir outputs/diagnostics
 """
 
 from __future__ import annotations
@@ -40,30 +40,34 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import r2_score
 
-from champ_data_processing import FIELD_LABELS, friendly_column_name
-from density_simulation import (
+from champ.columns import (
     ALTITUDE_COL,
     AVERAGE_SOLAR_FLUX_COL,
     DAILY_SOLAR_FLUX_COL,
     LATITUDE_COL,
     LONGITUDE_COL,
-    MAX_STATISTICS_PCT_ERROR,
-    MAX_VALID_ALTITUDE_M,
     MERGING_ELECTRIC_FIELD_COL,
-    MIN_VALID_ALTITUDE_M,
     MLT_COL,
     OBSERVED_DENSITY_COL,
-    PERCENTAGE_ERROR_COL,
     PREDICTED_DENSITY_COL,
     TIME_COL,
-    filter_by_altitude_range,
+    normalize_columns,
 )
+from champ.config import (
+    DEFAULT_DIAGNOSTICS,
+    DEFAULT_RESULTS_CSV,
+    DENSITY_SCALE,
+    MAX_STATISTICS_PCT_ERROR,
+    MAX_VALID_ALTITUDE_M,
+    MIN_VALID_ALTITUDE_M,
+    OVERLAP_END,
+    OVERLAP_START,
+    PROJECT_ROOT,
+)
+from champ.simulation import REQUIRED_COLUMNS, filter_by_altitude_range
 
-
-PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_INPUT = PROJECT_ROOT / "density_results.csv"
-DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "diagnostics_output"
-
+DEFAULT_INPUT = DEFAULT_RESULTS_CSV
+DEFAULT_OUTPUT_DIR = DEFAULT_DIAGNOSTICS
 # Well-known physical and orbital periods (in days) to explicitly test.
 KNOWN_CYCLES_DAYS: list[tuple[str, float]] = [
     ("Semidiurnal UT (12 h)", 0.5),
@@ -87,24 +91,8 @@ def load_diagnostic_frame(
     restrict_altitude: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Load density_results.csv and compute derived diagnostic features."""
-    raw = pd.read_csv(input_path)
-    df = raw.rename(columns={c: friendly_column_name(c) for c in raw.columns}).copy()
-
-    if OBSERVED_DENSITY_COL not in df.columns and FIELD_LABELS["observed_density"] in df.columns:
-        df = df.rename(columns={FIELD_LABELS["observed_density"]: OBSERVED_DENSITY_COL})
-
-    required = [
-        TIME_COL,
-        ALTITUDE_COL,
-        LATITUDE_COL,
-        LONGITUDE_COL,
-        MLT_COL,
-        DAILY_SOLAR_FLUX_COL,
-        AVERAGE_SOLAR_FLUX_COL,
-        MERGING_ELECTRIC_FIELD_COL,
-        OBSERVED_DENSITY_COL,
-        PREDICTED_DENSITY_COL,
-    ]
+    df = normalize_columns(pd.read_csv(input_path), density_alias=True)
+    required = [*REQUIRED_COLUMNS, PREDICTED_DENSITY_COL]
     missing = [col for col in required if col not in df.columns]
     if missing:
         raise KeyError(f"Input CSV is missing required columns: {', '.join(missing)}")
@@ -128,9 +116,7 @@ def load_diagnostic_frame(
         )
 
     df["pct_err"] = (
-        (df[PREDICTED_DENSITY_COL] - df[OBSERVED_DENSITY_COL])
-        / df[OBSERVED_DENSITY_COL]
-        * 100.0
+        (df[PREDICTED_DENSITY_COL] - df[OBSERVED_DENSITY_COL]) / df[OBSERVED_DENSITY_COL] * 100.0
     )
     # Log-ratio residual: ln(pred / obs)
     # Positive => overpredicting; Negative => underpredicting.
@@ -155,14 +141,11 @@ def load_diagnostic_frame(
     df["f107_spike"] = df[DAILY_SOLAR_FLUX_COL] - df[AVERAGE_SOLAR_FLUX_COL]
     df["lst_hours"] = (df["ut_hours"] + df[LONGITUDE_COL] / 15.0) % 24.0
 
-    # Calibration period labels matching density_model.py
-    overlap_start = pd.Timestamp("2004-08-01")
-    overlap_end = pd.Timestamp("2005-08-01")
     df["cal_period"] = np.where(
-        df[TIME_COL] < overlap_start,
+        df[TIME_COL] < OVERLAP_START,
         "Period 1 (2002-05 to 2004-07)",
         np.where(
-            df[TIME_COL] < overlap_end,
+            df[TIME_COL] < OVERLAP_END,
             "Overlap (2004-08 to 2005-07)",
             "Period 2 (2005-08 to 2009-07)",
         ),
@@ -178,7 +161,9 @@ def load_diagnostic_frame(
     df["em_delta_6h"] = df[MERGING_ELECTRIC_FIELD_COL] - df["em_roll_6h"]
 
     meta = {
-        "input_path": str(input_path),
+        "input_path": str(input_path.relative_to(PROJECT_ROOT))
+        if input_path.is_relative_to(PROJECT_ROOT)
+        else str(input_path),
         "total_before_filters": total_before_filters,
         "alt_removed": alt_removed,
         "pct_excluded": pct_excluded,
@@ -217,6 +202,7 @@ def _ols_r2(X: np.ndarray, y: np.ndarray) -> tuple[float, np.ndarray]:
 
 def analyze_periods_and_years(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compare bias, spread, and implied scale factor by calibration period and year."""
+
     def _agg(group_col: str) -> pd.DataFrame:
         rows = []
         for label, grp in df.groupby(group_col, sort=True):
@@ -231,7 +217,7 @@ def analyze_periods_and_years(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFr
                     "mape": float(grp["pct_err"].abs().mean()),
                     "mean_log_ratio": mean_lr,
                     "implied_scale_mult": float(np.exp(-mean_lr)),
-                    "effective_total_scale": float(1.267 * np.exp(-mean_lr)),
+                    "effective_total_scale": float(DENSITY_SCALE * np.exp(-mean_lr)),
                     "mean_alt_km": float(grp["altitude_km"].mean()),
                     "mean_p107": float(grp["p107"].mean()),
                     "mean_em": float(grp[MERGING_ELECTRIC_FIELD_COL].mean()),
@@ -274,12 +260,7 @@ def analyze_spectral_cycles(
     known_df = pd.DataFrame(known_rows).sort_values("r2_log_residual_pct", ascending=False)
 
     # 2. Daily-averaged Lomb-Scargle (captures 3d - 750d cleanly without orbital aliasing)
-    daily = (
-        df.set_index(TIME_COL)[["log_ratio", "pct_err"]]
-        .resample("1D")
-        .mean()
-        .dropna()
-    )
+    daily = df.set_index(TIME_COL)[["log_ratio", "pct_err"]].resample("1D").mean().dropna()
     t_daily = (daily.index - daily.index[0]).total_seconds().to_numpy(dtype=float) / 86400.0
     y_daily = daily["log_ratio"].to_numpy(dtype=float)
     y_daily_centered = y_daily - y_daily.mean()
@@ -292,12 +273,7 @@ def analyze_spectral_cycles(
     )
 
     # Sub-daily periodogram on 2-hour resampled series (0.25d to 10d)
-    bi_hourly = (
-        df.set_index(TIME_COL)[["log_ratio"]]
-        .resample("2h")
-        .mean()
-        .dropna()
-    )
+    bi_hourly = df.set_index(TIME_COL)[["log_ratio"]].resample("2h").mean().dropna()
     t_sub = (bi_hourly.index - bi_hourly.index[0]).total_seconds().to_numpy(dtype=float) / 86400.0
     y_sub = bi_hourly["log_ratio"].to_numpy(dtype=float)
     periods_short = np.geomspace(0.25, 10.0, 1500)
@@ -559,15 +535,55 @@ def analyze_interactions(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, pd.D
     """
     pair_specs: list[tuple[str, str, str, int, int, bool, bool]] = [
         ("Latitude x Day of Year (Hemisphere Season)", LATITUDE_COL, "doy", 10, 12, True, True),
-        ("Altitude x Solar Flux P10.7 (Variable Scale Height)", "altitude_km", "p107", 8, 8, False, False),
-        ("|Latitude| x Em (Auroral Heating Profile)", "abs_lat", MERGING_ELECTRIC_FIELD_COL, 8, 8, True, False),
+        (
+            "Altitude x Solar Flux P10.7 (Variable Scale Height)",
+            "altitude_km",
+            "p107",
+            8,
+            8,
+            False,
+            False,
+        ),
+        (
+            "|Latitude| x Em (Auroral Heating Profile)",
+            "abs_lat",
+            MERGING_ELECTRIC_FIELD_COL,
+            8,
+            8,
+            True,
+            False,
+        ),
         ("MLT x Latitude (Diurnal-Latitudinal Bulge)", MLT_COL, LATITUDE_COL, 12, 10, True, True),
         ("MLT x Solar Flux P10.7 (Diurnal Amplitude)", MLT_COL, "p107", 12, 8, True, False),
         ("Day of Year x Solar Flux P10.7 (Semiannual Scaling)", "doy", "p107", 12, 8, True, False),
-        ("Altitude x Em (Storm Scale Height)", "altitude_km", MERGING_ELECTRIC_FIELD_COL, 8, 8, False, False),
-        ("Mission Time x Altitude (Period Drift)", "days_since_start", "altitude_km", 10, 8, True, False),
+        (
+            "Altitude x Em (Storm Scale Height)",
+            "altitude_km",
+            MERGING_ELECTRIC_FIELD_COL,
+            8,
+            8,
+            False,
+            False,
+        ),
+        (
+            "Mission Time x Altitude (Period Drift)",
+            "days_since_start",
+            "altitude_km",
+            10,
+            8,
+            True,
+            False,
+        ),
         ("MLT x Day of Year (Seasonal Local Time)", MLT_COL, "doy", 12, 12, True, True),
-        ("Em x Em 6h Rolling Mean (Storm Memory)", MERGING_ELECTRIC_FIELD_COL, "em_roll_6h", 8, 8, False, False),
+        (
+            "Em x Em 6h Rolling Mean (Storm Memory)",
+            MERGING_ELECTRIC_FIELD_COL,
+            "em_roll_6h",
+            8,
+            8,
+            False,
+            False,
+        ),
     ]
 
     y = df["log_ratio"].to_numpy(dtype=float)
@@ -577,12 +593,16 @@ def analyze_interactions(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, pd.D
 
     for name, c1, c2, n1, n2, eq1, eq2 in pair_specs:
         b1 = (
-            pd.cut(df[c1], bins=np.linspace(df[c1].min(), df[c1].max(), n1 + 1), include_lowest=True)
+            pd.cut(
+                df[c1], bins=np.linspace(df[c1].min(), df[c1].max(), n1 + 1), include_lowest=True
+            )
             if eq1
             else pd.qcut(df[c1], q=n1, duplicates="drop")
         )
         b2 = (
-            pd.cut(df[c2], bins=np.linspace(df[c2].min(), df[c2].max(), n2 + 1), include_lowest=True)
+            pd.cut(
+                df[c2], bins=np.linspace(df[c2].min(), df[c2].max(), n2 + 1), include_lowest=True
+            )
             if eq2
             else pd.qcut(df[c2], q=n2, duplicates="drop")
         )
@@ -613,7 +633,9 @@ def analyze_interactions(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, pd.D
                 "r2_additive_pct": r2_add * 100.0,
                 "r2_joint_2d_pct": r2_2d * 100.0,
                 "pure_interaction_gain_pct": gain * 100.0,
-                "grid_bias_swing_pct": float(np.nanmax(pivot.to_numpy()) - np.nanmin(pivot.to_numpy())),
+                "grid_bias_swing_pct": float(
+                    np.nanmax(pivot.to_numpy()) - np.nanmin(pivot.to_numpy())
+                ),
             }
         )
 
@@ -885,7 +907,7 @@ def save_diagnostic_plots(
             color="#d62728",
             lw=1.7,
             ls="--",
-            label=f"Top 3 sinusoids ({p_str}; daily R²={r2_sin*100:.1f}%)",
+            label=f"Top 3 sinusoids ({p_str}; daily R²={r2_sin * 100:.1f}%)",
         )
     ax.axhline(0, color="black", lw=0.9, ls=":")
     ax.set_ylabel("Percentage Error (%)")
@@ -923,8 +945,18 @@ def save_diagnostic_plots(
             alpha=0.45,
             label="IQR (25-75%)",
         )
-        ax.plot(prof["x_mid"], prof["mean_pct"], "o-", color="#08519c", lw=1.7, ms=4, label="Mean % err")
-        ax.plot(prof["x_mid"], prof["median_pct"], "s--", color="#d62728", lw=1.1, ms=3, label="Median % err")
+        ax.plot(
+            prof["x_mid"], prof["mean_pct"], "o-", color="#08519c", lw=1.7, ms=4, label="Mean % err"
+        )
+        ax.plot(
+            prof["x_mid"],
+            prof["median_pct"],
+            "s--",
+            color="#d62728",
+            lw=1.1,
+            ms=3,
+            label="Median % err",
+        )
         ax.axhline(0, color="black", lw=0.9, ls=":")
         ax.set_title(label, fontsize=10)
         ax.set_ylabel("Pct Error (%)")
@@ -956,7 +988,9 @@ def save_diagnostic_plots(
         vmax = max(15.0, min(vmax, 60.0))
         im = ax.imshow(vals, aspect="auto", origin="lower", cmap="coolwarm", vmin=-vmax, vmax=vmax)
         ax.set_xticks(range(len(piv.columns)))
-        ax.set_xticklabels(_format_interval_labels(piv.columns), rotation=45, ha="right", fontsize=7.5)
+        ax.set_xticklabels(
+            _format_interval_labels(piv.columns), rotation=45, ha="right", fontsize=7.5
+        )
         ax.set_yticks(range(len(piv.index)))
         ax.set_yticklabels(_format_interval_labels(piv.index), fontsize=7.5)
         ax.set_title(key, fontsize=10)
@@ -1139,7 +1173,7 @@ def build_markdown_report(
         f"- **Mean % error**: `{meta['mean_pct_err']:+.2f}%` | **Median % error**: `{meta['median_pct_err']:+.2f}%` | **Std**: `{meta['std_pct_err']:.2f}%` | **MAPE**: `{meta['mape']:.2f}%`",
         f"- **Underpredicting share**: `{meta['underpredict_frac']:.1f}%` of points",
         f"- **Implied global scale adjustment**: multiplying predicted density by `{meta['implied_scale_multiplier']:.4f}` "
-        f"(effective scaling `{1.267 * meta['implied_scale_multiplier']:.4f}` vs published `1.2670`) centers the log-ratio at zero.",
+        f"(effective scaling `{DENSITY_SCALE * meta['implied_scale_multiplier']:.4f}` vs published `{DENSITY_SCALE:.4f}`) centers the log-ratio at zero.",
         "",
         "## 2. Calibration Period & Year Breakdown",
         _df_to_markdown(period_df, floatfmt=".3f"),
@@ -1230,7 +1264,7 @@ def print_console_summary(
         f"Mean % err: {meta['mean_pct_err']:+.2f}% | Median: {meta['median_pct_err']:+.2f}% | "
         f"MAPE: {meta['mape']:.2f}% | Underpredicting: {meta['underpredict_frac']:.1f}%\n"
         f"Implied scale multiplier: {meta['implied_scale_multiplier']:.4f} "
-        f"(effective total scale: {1.267 * meta['implied_scale_multiplier']:.4f} vs 1.2670)"
+        f"(effective total scale: {DENSITY_SCALE * meta['implied_scale_multiplier']:.4f} vs {DENSITY_SCALE:.4f})"
     )
 
     print("\n[1] CALIBRATION PERIOD BIAS")
@@ -1331,7 +1365,7 @@ def parse_args() -> argparse.Namespace:
         "--input",
         type=Path,
         default=DEFAULT_INPUT,
-        help="Path to density_results.csv (default: density_results.csv in project root).",
+        help="Path to density_results.csv (default: density_results.csv in outputs/).",
     )
     parser.add_argument(
         "--output-dir",

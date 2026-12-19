@@ -1,9 +1,11 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
+
+from champ.config import EARTH_RADIUS_KM
 
 
 def load_tnd_dataframe(file_path: str | Path) -> pd.DataFrame:
@@ -11,14 +13,17 @@ def load_tnd_dataframe(file_path: str | Path) -> pd.DataFrame:
     try:
         from netCDF4 import Dataset, num2date
     except ImportError as exc:
-        raise ImportError("Install the app dependencies with: python -m pip install -r requirements_streamlit.txt") from exc
+        raise ImportError(
+            "Install the app dependencies with: python -m pip install -r requirements.txt"
+        ) from exc
 
     with Dataset(file_path, "r") as dataset:
         if "time" not in dataset.variables:
             raise ValueError("This NetCDF file has no 'time' variable.")
         time_var = dataset.variables["time"]
         dates = num2date(
-            time_var[:], units=time_var.units,
+            time_var[:],
+            units=time_var.units,
             calendar=getattr(time_var, "calendar", "standard"),
             only_use_cftime_datetimes=False,
         )
@@ -60,10 +65,20 @@ def load_sp3_dataframe(
                         if (minute_sec % step) != 0:
                             epoch = None
                             continue
-                    candidate = datetime(int(fields[1]), int(fields[2]), int(fields[3]),
-                                         int(fields[4]), int(float(fields[5])), tzinfo=timezone.utc)
+                    candidate = datetime(
+                        int(fields[1]),
+                        int(fields[2]),
+                        int(fields[3]),
+                        int(fields[4]),
+                        int(float(fields[5])),
+                        tzinfo=timezone.utc,
+                    )
                     candidate += timedelta(seconds=float(fields[6]))
-                    if step is not None and not fast_subhour_step and (int(round(candidate.timestamp())) % step) != 0:
+                    if (
+                        step is not None
+                        and not fast_subhour_step
+                        and (int(round(candidate.timestamp())) % step) != 0
+                    ):
                         epoch = None
                     else:
                         epoch = candidate
@@ -97,16 +112,18 @@ def load_sp3_dataframe(
         return pd.DataFrame()
     frame = pd.DataFrame(records.values()).sort_values("time").reset_index(drop=True)
     if not frame.empty:
-        frame["altitude_km"] = (frame["x_km"] ** 2 + frame["y_km"] ** 2 + frame["z_km"] ** 2) ** 0.5 - 6371.0
-        derived_speed_km_s = (
-            (frame["x_km"].diff() ** 2 + frame["y_km"].diff() ** 2 + frame["z_km"].diff() ** 2) ** 0.5
-            / frame["time"].diff().dt.total_seconds()
-        )
+        frame["altitude_km"] = (
+            frame["x_km"] ** 2 + frame["y_km"] ** 2 + frame["z_km"] ** 2
+        ) ** 0.5 - EARTH_RADIUS_KM
         if {"vx_m_s", "vy_m_s", "vz_m_s"}.issubset(frame.columns):
-            frame["speed_m_s"] = (frame["vx_m_s"] ** 2 + frame["vy_m_s"] ** 2 + frame["vz_m_s"] ** 2) ** 0.5
+            frame["speed_m_s"] = (
+                frame["vx_m_s"] ** 2 + frame["vy_m_s"] ** 2 + frame["vz_m_s"] ** 2
+            ) ** 0.5
             frame["speed_km_s"] = frame["speed_m_s"] / 1000.0
         else:
-            frame["speed_km_s"] = derived_speed_km_s
+            frame["speed_km_s"] = (
+                frame["x_km"].diff() ** 2 + frame["y_km"].diff() ** 2 + frame["z_km"].diff() ** 2
+            ) ** 0.5 / frame["time"].diff().dt.total_seconds()
             frame["speed_m_s"] = frame["speed_km_s"] * 1000.0
         frame["velocity_m_s"] = frame["speed_m_s"]
         frame.attrs["source"] = str(path)
@@ -118,14 +135,24 @@ def load_sp3_files_dataframe(
     sample_every_seconds: int | None = None,
 ) -> pd.DataFrame:
     """Combine multiple SP3 files into one time-ordered orbit/velocity DataFrame."""
-    frames = [load_sp3_dataframe(path, sample_every_seconds=sample_every_seconds) for path in file_paths]
+    frames = [
+        load_sp3_dataframe(path, sample_every_seconds=sample_every_seconds) for path in file_paths
+    ]
     frames = [frame for frame in frames if not frame.empty]
     if not frames:
         return pd.DataFrame(
             columns=[
-                "time", "x_km", "y_km", "z_km", "altitude_km",
-                "vx_m_s", "vy_m_s", "vz_m_s", "speed_m_s",
-                "speed_km_s", "velocity_m_s",
+                "time",
+                "x_km",
+                "y_km",
+                "z_km",
+                "altitude_km",
+                "vx_m_s",
+                "vy_m_s",
+                "vz_m_s",
+                "speed_m_s",
+                "speed_km_s",
+                "velocity_m_s",
             ]
         )
     combined = pd.concat(frames, ignore_index=True)
@@ -251,7 +278,13 @@ def build_inventory(data_root: str | Path, include_extra_archive: bool = False) 
                 status = "Incomplete transfer — do not process"
             else:
                 status = "Extra product from interrupted full-archive mirror"
-            row = _record(path, root, "Other GFZ archive product", "Not required for orbit/density display", "Varies")
+            row = _record(
+                path,
+                root,
+                "Other GFZ archive product",
+                "Not required for orbit/density display",
+                "Varies",
+            )
             row["status"] = status
             rows.append(row)
 

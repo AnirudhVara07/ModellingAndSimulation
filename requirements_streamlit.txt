@@ -1,6 +1,0 @@
-﻿streamlit
-pandas
-numpy
-netCDF4
-altair
-plotly

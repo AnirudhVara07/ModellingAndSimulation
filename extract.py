@@ -1,26 +1,33 @@
-﻿from datetime import datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from champ_data_processing import (
+from champ.columns import (
+    friendly_column_name,
+    make_readable_csv,
+)
+from champ.config import (
+    DEFAULT_COMBINED_FIELDS,
+    DEFAULT_DATA_ROOT,
+    DEFAULT_PROCESSED_CSV,
+)
+from champ.processing import (
     available_date_range,
     extract_champ_data,
     fields_for_product,
     files_for_date_range,
-    friendly_column_name,
-    make_readable_csv,
     sample_by_interval,
 )
 
-
-DEFAULT_DATA_ROOT = Path(__file__).parent / "champ_data"
-OUTPUT_PATH = Path(__file__).parent / "processed_champ_data.csv"
+OUTPUT_PATH = DEFAULT_PROCESSED_CSV
 
 st.set_page_config(page_title="CHAMP data extraction", layout="wide")
 st.title("CHAMP data extraction")
-st.caption("Choose a date range, then extract selected fields into a readable CSV at the chosen sampling rate.")
+st.caption(
+    "Choose a date range, then extract selected fields into a readable CSV at the chosen sampling rate."
+)
 
 with st.sidebar:
     st.header("Extraction settings")
@@ -71,13 +78,9 @@ sp3_candidates = candidates["sp3"]
 
 with st.sidebar:
     all_fields = fields_for_product(product)
-    if product == "tnd":
-        default_fields = ["time", "alt", "density", "lat", "lon", "mlt"]
-    elif product == "sp3":
-        default_fields = ["time", "altitude_km", "x_km", "y_km", "z_km", "vx_m_s", "vy_m_s", "vz_m_s"]
-    else:
-        default_fields = ["time", "alt", "density", "lat", "lon", "mlt", "x_km", "y_km", "z_km", "vx_m_s", "vy_m_s", "vz_m_s"]
-    default_fields += ["daily_solar_flux", "average_solar_flux", "merging_electric_field"]
+    default_fields = DEFAULT_COMBINED_FIELDS
+    if product == "sp3":
+        default_fields = ["time", "altitude_km", *DEFAULT_COMBINED_FIELDS[6:]]
     selected_fields = st.multiselect(
         "Fields to keep in the CSV",
         all_fields,
@@ -85,11 +88,17 @@ with st.sidebar:
         format_func=friendly_column_name,
         help="Time is always kept. Solar flux and merging electric field come from the NASA OMNI2 files in champ_data/space_weather/OMNI2_hourly; magnetic local time comes from TND.",
     )
-    sampling_mode = st.selectbox("Sampling rate", ["Original resolution", "Limit points per interval"])
+    sampling_mode = st.selectbox(
+        "Sampling rate", ["Original resolution", "Limit points per interval"]
+    )
     if sampling_mode == "Limit points per interval":
         interval_size = st.number_input("Interval size", min_value=1, value=1, step=1)
-        interval_unit = st.selectbox("Interval unit", ["Seconds", "Minutes", "Hours", "Days", "Months", "Years"])
-        points_per_interval = st.number_input("Points to keep per interval", min_value=1, value=10, step=1)
+        interval_unit = st.selectbox(
+            "Interval unit", ["Seconds", "Minutes", "Hours", "Days", "Months", "Years"]
+        )
+        points_per_interval = st.number_input(
+            "Points to keep per interval", min_value=1, value=10, step=1
+        )
     else:
         interval_size, interval_unit, points_per_interval = 1, "Seconds", 1
     extract_clicked = st.button("Extract selected files", type="primary", width="stretch")
@@ -161,11 +170,15 @@ extracted = st.session_state.get("champ_extracted_frame")
 if extracted is None:
     st.info("Choose files in the left sidebar, then select **Extract selected files**.")
 elif extracted.empty:
-    st.warning("No rows were found. Adjust the date range or source file selection and extract again.")
+    st.warning(
+        "No rows were found. Adjust the date range or source file selection and extract again."
+    )
 else:
     display_frame = make_readable_csv(extracted)
     source_rows = st.session_state.get("champ_extracted_source_rows", len(extracted))
-    sampling_config = st.session_state.get("champ_extracted_sampling", ("Original resolution", 1, "Seconds", 1))
+    sampling_config = st.session_state.get(
+        "champ_extracted_sampling", ("Original resolution", 1, "Seconds", 1)
+    )
     tnd_count, sp3_count = st.session_state.get("champ_extracted_files", (0, 0))
     st.success(
         f"Prepared {len(extracted):,} rows from {st.session_state['champ_extracted_product']} "
@@ -196,6 +209,7 @@ else:
         )
     with save_column:
         if st.button("Save for viewer app", width="stretch"):
+            OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
             display_frame.to_csv(OUTPUT_PATH, index=False)
             st.success(f"Saved to {OUTPUT_PATH}")
 

@@ -1,3 +1,6 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 champ_data/
+.venv/
+.ruff_cache/
+outputs/

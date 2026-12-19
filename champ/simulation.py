@@ -1,38 +1,32 @@
-from pathlib import Path
-
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from champ_data_processing import FIELD_LABELS, friendly_column_name
-from density_model import atmospheric_density_vectorized
-
-
-PROJECT_ROOT = Path(__file__).resolve().parent
-
-TIME_COL = FIELD_LABELS["time"]
-ALTITUDE_COL = FIELD_LABELS["alt"]
-LATITUDE_COL = FIELD_LABELS["lat"]
-LONGITUDE_COL = FIELD_LABELS["lon"]
-MLT_COL = FIELD_LABELS["mlt"]
-DAILY_SOLAR_FLUX_COL = FIELD_LABELS["daily_solar_flux"]
-AVERAGE_SOLAR_FLUX_COL = FIELD_LABELS["average_solar_flux"]
-MERGING_ELECTRIC_FIELD_COL = FIELD_LABELS["merging_electric_field"]
-OBSERVED_DENSITY_COL = FIELD_LABELS["density"]
-PREDICTED_DENSITY_COL = FIELD_LABELS["predicted_density"]
-ERROR_COL = FIELD_LABELS["density_error"]
-PERCENTAGE_ERROR_COL = FIELD_LABELS["percentage_error"]
-OBSERVED_DRAG_COL = FIELD_LABELS["drag_accel_m_s2"]
-PREDICTED_DRAG_COL = FIELD_LABELS["predicted_drag_accel_m_s2"]
-
-# Exclude extreme percentage-error outliers when computing error metrics, correlation, and summary stats.
-MAX_STATISTICS_PCT_ERROR = 150.0
-
-# Valid CH-Therm-2018 altitude bounds (metres and kilometres).
-MIN_VALID_ALTITUDE_KM = 310.0
-MAX_VALID_ALTITUDE_KM = 470.0
-MIN_VALID_ALTITUDE_M = MIN_VALID_ALTITUDE_KM * 1000.0
-MAX_VALID_ALTITUDE_M = MAX_VALID_ALTITUDE_KM * 1000.0
+from champ.columns import (
+    ALTITUDE_COL,
+    AVERAGE_SOLAR_FLUX_COL,
+    DAILY_SOLAR_FLUX_COL,
+    ERROR_COL,
+    FIELD_LABELS,
+    LATITUDE_COL,
+    LONGITUDE_COL,
+    MERGING_ELECTRIC_FIELD_COL,
+    MLT_COL,
+    OBSERVED_DENSITY_COL,
+    OBSERVED_DRAG_COL,
+    PERCENTAGE_ERROR_COL,
+    PREDICTED_DENSITY_COL,
+    PREDICTED_DRAG_COL,
+    TIME_COL,
+    normalize_columns,
+)
+from champ.config import (
+    MAX_STATISTICS_PCT_ERROR,
+    MAX_VALID_ALTITUDE_M,
+    MIN_VALID_ALTITUDE_M,
+    MODEL_END,
+    MODEL_START,
+)
+from champ.density import atmospheric_density_vectorized
 
 _ALTITUDE_METRE_COLUMNS = {
     "alt",
@@ -67,17 +61,13 @@ REQUIRED_COLUMNS = [
 
 def run_density_simulation(data: pd.DataFrame) -> pd.DataFrame:
     """Calculate CH-Therm-2018 predicted densities and errors on processed CHAMP data."""
-    data = data.rename(columns={col: friendly_column_name(col) for col in data.columns}).copy()
-
-    if OBSERVED_DENSITY_COL not in data.columns and FIELD_LABELS["observed_density"] in data.columns:
-        data = data.rename(columns={FIELD_LABELS["observed_density"]: OBSERVED_DENSITY_COL})
-
+    data = normalize_columns(data, density_alias=True)
     missing = [col for col in REQUIRED_COLUMNS if col not in data.columns]
     if missing:
         raise KeyError(
             "Missing required columns in input CSV: "
             + ", ".join(missing)
-            + ". Re-extract processed_champ_data.csv using streamlit_extract.py with default fields."
+            + ". Re-extract processed_champ_data.csv using extract.py with default fields."
         )
 
     data[TIME_COL] = pd.to_datetime(data[TIME_COL], utc=True, errors="coerce").dt.tz_localize(None)
@@ -95,8 +85,8 @@ def run_density_simulation(data: pd.DataFrame) -> pd.DataFrame:
     data = data[
         data[ALTITUDE_COL].between(MIN_VALID_ALTITUDE_M, MAX_VALID_ALTITUDE_M)
         & data[LATITUDE_COL].between(-90, 90)
-        & (data[TIME_COL] >= "2000-08-01")
-        & (data[TIME_COL] < "2009-08-01")
+        & (data[TIME_COL] >= MODEL_START)
+        & (data[TIME_COL] < MODEL_END)
     ].copy()
 
     # Calculate density for every observation (vectorized CH-Therm-2018)
@@ -198,22 +188,7 @@ def compute_density_statistics(
         else None
     )
     if obs_col is None or PREDICTED_DENSITY_COL not in data.columns:
-        return {
-            "total_count": 0,
-            "used_count": 0,
-            "excluded_count": 0,
-            "max_abs_pct_error": float(max_abs_pct_error),
-            "mean_obs": float("nan"),
-            "mean_pred": float("nan"),
-            "bias": float("nan"),
-            "bias_pct": float("nan"),
-            "mpe": float("nan"),
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "mape": float("nan"),
-            "corr": float("nan"),
-            "r2": float("nan"),
-        }
+        return _empty_statistics(max_abs_pct_error, 0, density=True)
 
     obs = pd.to_numeric(data[obs_col], errors="coerce")
     pred = pd.to_numeric(data[PREDICTED_DENSITY_COL], errors="coerce")
@@ -222,22 +197,7 @@ def compute_density_statistics(
     total_count = int(len(valid))
 
     if total_count == 0:
-        return {
-            "total_count": 0,
-            "used_count": 0,
-            "excluded_count": 0,
-            "max_abs_pct_error": float(max_abs_pct_error),
-            "mean_obs": float("nan"),
-            "mean_pred": float("nan"),
-            "bias": float("nan"),
-            "bias_pct": float("nan"),
-            "mpe": float("nan"),
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "mape": float("nan"),
-            "corr": float("nan"),
-            "r2": float("nan"),
-        }
+        return _empty_statistics(max_abs_pct_error, 0, density=True)
 
     valid["err"] = valid["pred"] - valid["obs"]
     valid["pct_err"] = (valid["err"] / valid["obs"]) * 100.0
@@ -246,22 +206,7 @@ def compute_density_statistics(
     excluded_count = total_count - used_count
 
     if used_count == 0:
-        return {
-            "total_count": total_count,
-            "used_count": 0,
-            "excluded_count": excluded_count,
-            "max_abs_pct_error": float(max_abs_pct_error),
-            "mean_obs": float("nan"),
-            "mean_pred": float("nan"),
-            "bias": float("nan"),
-            "bias_pct": float("nan"),
-            "mpe": float("nan"),
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "mape": float("nan"),
-            "corr": float("nan"),
-            "r2": float("nan"),
-        }
+        return _empty_statistics(max_abs_pct_error, total_count, density=True)
 
     mean_obs = float(cropped["obs"].mean())
     mean_pred = float(cropped["pred"].mean())
@@ -323,20 +268,7 @@ def compute_drag_statistics(
     used_count = int(len(cropped))
     excluded_count = total_count - used_count
     if used_count == 0:
-        return {
-            "total_count": total_count,
-            "used_count": 0,
-            "excluded_count": excluded_count,
-            "max_abs_pct_error": float(max_abs_pct_error),
-            "mean_obs": float("nan"),
-            "mean_pred": float("nan"),
-            "bias": float("nan"),
-            "bias_pct": float("nan"),
-            "mae": float("nan"),
-            "rmse": float("nan"),
-            "mape": float("nan"),
-            "corr": float("nan"),
-        }
+        return _empty_statistics(max_abs_pct_error, total_count, density=False)
 
     err = cropped["pred"] - cropped["obs"]
     drag_pct_err = (err / cropped["obs"]) * 100.0
@@ -345,7 +277,7 @@ def compute_drag_statistics(
     bias = float(err.mean())
     bias_pct = ((mean_pred - mean_obs) / mean_obs * 100.0) if mean_obs else float("nan")
     mae = float(np.mean(np.abs(err)))
-    rmse = float(np.sqrt(np.mean(err ** 2)))
+    rmse = float(np.sqrt(np.mean(err**2)))
     mape = float(np.mean(np.abs(drag_pct_err)))
     corr = float(cropped["obs"].corr(cropped["pred"])) if used_count > 1 else float("nan")
 
@@ -365,40 +297,14 @@ def compute_drag_statistics(
     }
 
 
-if __name__ == "__main__":
-    # 1. Load processed data
-    input_path = PROJECT_ROOT / "processed_champ_data.csv"
-    if not input_path.is_file() and (PROJECT_ROOT / "data" / "processed_champ_data.csv").is_file():
-        input_path = PROJECT_ROOT / "data" / "processed_champ_data.csv"
-
-    output_path = PROJECT_ROOT / "density_results.csv"
-
-    raw_data = pd.read_csv(input_path)
-    results = run_density_simulation(raw_data)
-
-    # 2. Save results
-    results.to_csv(output_path, index=False)
-
-    # 3. Plot observed and predicted density
-    plt.figure(figsize=(12, 5))
-
-    plt.plot(
-        results[TIME_COL],
-        results[OBSERVED_DENSITY_COL],
-        label="CHAMP observations",
+def _empty_statistics(limit, total_count, *, density):
+    metrics = ["mean_obs", "mean_pred", "bias", "bias_pct", "mae", "rmse", "mape", "corr"]
+    if density:
+        metrics.extend(["mpe", "r2"])
+    return dict(
+        total_count=total_count,
+        used_count=0,
+        excluded_count=total_count,
+        max_abs_pct_error=float(limit),
+        **dict.fromkeys(metrics, float("nan")),
     )
-
-    plt.plot(
-        results[TIME_COL],
-        results[PREDICTED_DENSITY_COL],
-        label="Model predictions",
-    )
-
-    plt.xlabel(TIME_COL)
-    plt.ylabel(OBSERVED_DENSITY_COL)
-    plt.title("CHAMP Observed vs Predicted Density")
-
-    plt.legend()
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
