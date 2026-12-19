@@ -1,4 +1,4 @@
-time_min,x_km,y_km,z_km,altitude_km,speed_km_s,density_kg_m3,drag_accel_m_s2,solar_flux_f107,geomag_ap
+Elapsed time (minutes),Position X (km),Position Y (km),Position Z (km),Altitude (km),Speed (km/s),Neutral density (kg/m³),Drag acceleration (m/s²),Solar flux F10.7,Geomagnetic Ap index
 0,6764.581,0.000,0.000,386.4437,7.683911,4.878179e-12,6.336436e-09,130.000,5.000
 1,6748.907,286.149,361.031,386.4751,7.683875,4.881528e-12,6.340727e-09,130.419,5.000
 2,6701.961,570.973,720.389,386.5690,7.683769,4.879309e-12,6.337670e-09,130.836,5.000

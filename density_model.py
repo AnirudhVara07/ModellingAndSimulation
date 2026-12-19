@@ -498,6 +498,147 @@ def atmospheric_density(
 
     # Published absolute-density scaling adjustment
     if apply_scaling:
-        density *= 1.267
+        A=1.424-1.267
+        A=0
+        density *= (1.267+A)
 
     return float(density)
+
+
+def _density_for_period_array(
+    altitude,
+    P10_7,
+    day_of_year,
+    magnetic_local_time,
+    latitude,
+    longitude,
+    merging_electric_field,
+    parameters,
+):
+    """Vectorized CH-Therm-2018 density for a single parameter period."""
+    f1 = baseline_density(altitude, parameters)
+    f2 = solar_factor(P10_7, parameters)
+    f3 = seasonal_factor(day_of_year, parameters)
+    f4 = magnetic_local_time_factor(magnetic_local_time, parameters)
+    f5 = latitude_factor(latitude, parameters)
+    f6 = longitude_factor(longitude, parameters)
+    f7 = geomagnetic_factor(merging_electric_field, parameters)
+
+    valid = np.ones_like(f1, dtype=bool)
+    for factor in (f1, f2, f3, f4, f5, f6, f7):
+        valid &= np.isfinite(factor) & (factor > 0)
+
+    density = np.where(valid, f1 * f2 * f3 * f4 * f5 * f6 * f7, np.nan)
+    return density
+
+
+def atmospheric_density_vectorized(
+    altitude,
+    dates,
+    daily_solar_flux,
+    average_solar_flux,
+    magnetic_local_time,
+    latitude,
+    longitude,
+    merging_electric_field,
+    apply_scaling=True,
+) -> np.ndarray:
+    """Vectorized CH-Therm-2018 atmospheric density calculation for arrays/Series."""
+    import pandas as pd
+
+    alt = np.asarray(altitude, dtype=float)
+    f107_daily = np.asarray(daily_solar_flux, dtype=float)
+    f107_avg = np.asarray(average_solar_flux, dtype=float)
+    mlt = np.asarray(magnetic_local_time, dtype=float)
+    lat = np.asarray(latitude, dtype=float)
+    lon = np.asarray(longitude, dtype=float)
+    em = np.asarray(merging_electric_field, dtype=float)
+
+    times = pd.DatetimeIndex(pd.to_datetime(dates, utc=True, errors="coerce")).tz_localize(None)
+    day_of_year = (
+        times.dayofyear.to_numpy(dtype=float)
+        + (
+            times.hour.to_numpy(dtype=float) * 3600.0
+            + times.minute.to_numpy(dtype=float) * 60.0
+            + times.second.to_numpy(dtype=float)
+            + times.microsecond.to_numpy(dtype=float) / 1e6
+        )
+        / 86400.0
+    )
+    P10_7 = calculate_solar_flux(f107_daily, f107_avg)
+
+    model_start = pd.Timestamp(2000, 8, 1)
+    overlap_start = pd.Timestamp(2004, 8, 1)
+    overlap_end = pd.Timestamp(2005, 8, 1)
+    model_end = pd.Timestamp(2009, 8, 1)
+
+    in_domain = (
+        (alt >= 310_000.0)
+        & (alt <= 470_000.0)
+        & (lat >= -90.0)
+        & (lat <= 90.0)
+        & (times >= model_start)
+        & (times < model_end)
+    )
+
+    p1_mask = in_domain & (times < overlap_start)
+    ov_mask = in_domain & (times >= overlap_start) & (times < overlap_end)
+    p2_mask = in_domain & (times >= overlap_end)
+
+    result = np.full(len(alt), np.nan, dtype=float)
+
+    if np.any(p1_mask):
+        result[p1_mask] = _density_for_period_array(
+            alt[p1_mask],
+            P10_7[p1_mask],
+            day_of_year[p1_mask],
+            mlt[p1_mask],
+            lat[p1_mask],
+            lon[p1_mask],
+            em[p1_mask],
+            PARAMETERS_1,
+        )
+
+    if np.any(p2_mask):
+        result[p2_mask] = _density_for_period_array(
+            alt[p2_mask],
+            P10_7[p2_mask],
+            day_of_year[p2_mask],
+            mlt[p2_mask],
+            lat[p2_mask],
+            lon[p2_mask],
+            em[p2_mask],
+            PARAMETERS_2,
+        )
+
+    if np.any(ov_mask):
+        d1 = _density_for_period_array(
+            alt[ov_mask],
+            P10_7[ov_mask],
+            day_of_year[ov_mask],
+            mlt[ov_mask],
+            lat[ov_mask],
+            lon[ov_mask],
+            em[ov_mask],
+            PARAMETERS_1,
+        )
+        d2 = _density_for_period_array(
+            alt[ov_mask],
+            P10_7[ov_mask],
+            day_of_year[ov_mask],
+            mlt[ov_mask],
+            lat[ov_mask],
+            lon[ov_mask],
+            em[ov_mask],
+            PARAMETERS_2,
+        )
+        ov_seconds = (overlap_end - overlap_start).total_seconds()
+        weight = (times[ov_mask] - overlap_start).total_seconds().to_numpy(dtype=float) / ov_seconds
+        result[ov_mask] = (1.0 - weight) * d1 + weight * d2
+
+    if apply_scaling:
+        A=1.424-1.267
+        A=0
+        result *= (1.267+A)
+
+    return result
