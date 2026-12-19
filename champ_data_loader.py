@@ -35,7 +35,10 @@ def load_tnd_dataframe(file_path: str | Path) -> pd.DataFrame:
         return frame
 
 
-def load_sp3_dataframe(file_path: str | Path) -> pd.DataFrame:
+def load_sp3_dataframe(
+    file_path: str | Path,
+    sample_every_seconds: int | None = None,
+) -> pd.DataFrame:
     """Read L06 SP3 position and velocity records into a DataFrame."""
     import gzip
     import math
@@ -45,17 +48,31 @@ def load_sp3_dataframe(file_path: str | Path) -> pd.DataFrame:
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     records: dict[datetime, dict] = {}
     epoch = None
+    step = int(sample_every_seconds) if sample_every_seconds and sample_every_seconds > 30 else None
+    fast_subhour_step = step is not None and (3600 % step) == 0
     with opener(path, "rt", encoding="ascii", errors="replace") as stream:
         for line in stream:
             if line.startswith("*"):
                 fields = line.split()
                 try:
-                    epoch = datetime(int(fields[1]), int(fields[2]), int(fields[3]),
-                                     int(fields[4]), int(float(fields[5])), tzinfo=timezone.utc)
-                    epoch += timedelta(seconds=float(fields[6]))
+                    if fast_subhour_step:
+                        minute_sec = int(float(fields[5])) * 60 + int(round(float(fields[6])))
+                        if (minute_sec % step) != 0:
+                            epoch = None
+                            continue
+                    candidate = datetime(int(fields[1]), int(fields[2]), int(fields[3]),
+                                         int(fields[4]), int(float(fields[5])), tzinfo=timezone.utc)
+                    candidate += timedelta(seconds=float(fields[6]))
+                    if step is not None and not fast_subhour_step and (int(round(candidate.timestamp())) % step) != 0:
+                        epoch = None
+                    else:
+                        epoch = candidate
                 except (ValueError, IndexError):
                     epoch = None
-            elif epoch is not None and line.startswith("PL06"):
+                continue
+            if epoch is None:
+                continue
+            if line.startswith("PL06"):
                 fields = line.split()
                 try:
                     x, y, z = (float(v) for v in fields[1:4])  # SP3 positions are kilometres.
@@ -65,7 +82,7 @@ def load_sp3_dataframe(file_path: str | Path) -> pd.DataFrame:
                         )
                 except (ValueError, IndexError):
                     continue
-            elif epoch is not None and line.startswith("VL06"):
+            elif line.startswith("VL06"):
                 fields = line.split()
                 try:
                     # SP3 velocity components are in decimetres/second; convert to m/s.
@@ -76,6 +93,8 @@ def load_sp3_dataframe(file_path: str | Path) -> pd.DataFrame:
                         )
                 except (ValueError, IndexError):
                     continue
+    if not records:
+        return pd.DataFrame()
     frame = pd.DataFrame(records.values()).sort_values("time").reset_index(drop=True)
     if not frame.empty:
         frame["altitude_km"] = (frame["x_km"] ** 2 + frame["y_km"] ** 2 + frame["z_km"] ** 2) ** 0.5 - 6371.0
@@ -89,8 +108,33 @@ def load_sp3_dataframe(file_path: str | Path) -> pd.DataFrame:
         else:
             frame["speed_km_s"] = derived_speed_km_s
             frame["speed_m_s"] = frame["speed_km_s"] * 1000.0
+        frame["velocity_m_s"] = frame["speed_m_s"]
         frame.attrs["source"] = str(path)
     return frame
+
+
+def load_sp3_files_dataframe(
+    file_paths: Iterable[str | Path],
+    sample_every_seconds: int | None = None,
+) -> pd.DataFrame:
+    """Combine multiple SP3 files into one time-ordered orbit/velocity DataFrame."""
+    frames = [load_sp3_dataframe(path, sample_every_seconds=sample_every_seconds) for path in file_paths]
+    frames = [frame for frame in frames if not frame.empty]
+    if not frames:
+        return pd.DataFrame(
+            columns=[
+                "time", "x_km", "y_km", "z_km", "altitude_km",
+                "vx_m_s", "vy_m_s", "vz_m_s", "speed_m_s",
+                "speed_km_s", "velocity_m_s",
+            ]
+        )
+    combined = pd.concat(frames, ignore_index=True)
+    combined = (
+        combined.sort_values("time")
+        .drop_duplicates(subset="time", keep="first")
+        .reset_index(drop=True)
+    )
+    return combined
 
 
 PRODUCTS = [
