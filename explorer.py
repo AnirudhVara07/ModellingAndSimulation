@@ -9,7 +9,15 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from champ.altitude import add_altitude_simulation
-from champ.charts import render_altitude, render_density, render_drag, render_validation
+from champ.charts import (
+    TEMP_CONSTANT_KEYS,
+    bake_session_constants_and_reload,
+    recompute_and_save_all,
+    render_altitude,
+    render_density,
+    render_drag,
+    render_validation,
+)
 from champ.columns import (
     ALTITUDE_COL,
     OBSERVED_DENSITY_COL,
@@ -20,11 +28,8 @@ from champ.columns import (
     friendly_column_name,
     normalize_columns,
 )
+from champ import config as cfg
 from champ.config import (
-    CHAMP,
-    CHAMP_AREA,
-    CHAMP_C_D,
-    CHAMP_MASS,
     DEFAULT_DATA_ROOT,
     DEFAULT_PROCESSED_CSV,
     DEFAULT_RESULTS_CSV,
@@ -413,46 +418,111 @@ has_drag_comparison = OBSERVED_DRAG_COL in data.columns and PREDICTED_DRAG_COL i
 
 if has_density_comparison or has_altitude_comparison or has_drag_comparison:
     st.divider()
-    header_col, reset_all_col = st.columns([3.2, 1.0])
+    header_col, bake_col, reset_all_col = st.columns([2.4, 1.3, 1.1])
     with header_col:
         st.subheader("Our Model vs CHAMP Observations")
+
+    bake_notice = st.session_state.pop("bake_notice", None)
+    if bake_notice:
+        st.success(bake_notice)
+
+    _temp_constant_keys = (
+        "opt_density_scale",
+        "opt_density_offset",
+        "opt_density_result",
+        "opt_champ_c_d",
+        "opt_champ_area",
+        "opt_champ_mass",
+        "opt_drag_result",
+        "opt_decay_c_d",
+        "opt_decay_area",
+        "opt_decay_mass",
+        "opt_decay_result",
+        "drag_c_d",
+        "drag_cax",
+        "drag_cay",
+        "drag_mass",
+    )
+
+    def _recompute_and_save_all() -> None:
+        if DEFAULT_PROCESSED_CSV.is_file():
+            modeled = run_models(pd.read_csv(DEFAULT_PROCESSED_CSV))
+            DEFAULT_RESULTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+            modeled.to_csv(DEFAULT_RESULTS_CSV, index=False)
+            if st.session_state.get("explorer_model_frame") is not None:
+                st.session_state["explorer_model_frame"] = modeled
+            st.cache_data.clear()
+        if st.session_state.get("live_archive_frame") is not None:
+            raw_live = st.session_state["live_archive_frame"]
+            if has_required_model_columns(raw_live):
+                st.session_state["live_archive_frame"] = run_models(select_model_fields(raw_live))
 
     any_custom_constants = (
         not np.isclose(float(st.session_state.get("opt_density_scale", 1.0)), 1.0)
         or not np.isclose(float(st.session_state.get("opt_density_offset", 0.0)), 0.0)
-        or not np.isclose(float(st.session_state.get("opt_champ_c_d", CHAMP_C_D)), CHAMP_C_D)
-        or not np.isclose(float(st.session_state.get("opt_champ_area", CHAMP_AREA)), CHAMP_AREA)
-        or not np.isclose(float(st.session_state.get("opt_champ_mass", CHAMP_MASS)), CHAMP_MASS)
-        or not np.isclose(float(st.session_state.get("opt_decay_c_d", CHAMP_C_D)), CHAMP_C_D)
-        or not np.isclose(float(st.session_state.get("opt_decay_area", CHAMP_AREA)), CHAMP_AREA)
-        or not np.isclose(float(st.session_state.get("opt_decay_mass", CHAMP_MASS)), CHAMP_MASS)
-        or not np.isclose(float(st.session_state.get("drag_c_d", CHAMP.C_D)), CHAMP.C_D)
-        or not np.isclose(float(st.session_state.get("drag_cax", CHAMP.CAX)), CHAMP.CAX)
-        or not np.isclose(float(st.session_state.get("drag_cay", CHAMP.CAY)), CHAMP.CAY)
-        or not np.isclose(float(st.session_state.get("drag_mass", CHAMP.MASS)), CHAMP.MASS)
+        or not np.isclose(float(st.session_state.get("opt_champ_c_d", cfg.CHAMP_C_D)), cfg.CHAMP_C_D)
+        or not np.isclose(float(st.session_state.get("opt_champ_area", cfg.CHAMP_AREA)), cfg.CHAMP_AREA)
+        or not np.isclose(float(st.session_state.get("opt_champ_mass", cfg.CHAMP_MASS)), cfg.CHAMP_MASS)
+        or not np.isclose(float(st.session_state.get("opt_decay_c_d", cfg.CHAMP_C_D)), cfg.CHAMP_C_D)
+        or not np.isclose(float(st.session_state.get("opt_decay_area", cfg.CHAMP_AREA)), cfg.CHAMP_AREA)
+        or not np.isclose(float(st.session_state.get("opt_decay_mass", cfg.CHAMP_MASS)), cfg.CHAMP_MASS)
+        or not np.isclose(float(st.session_state.get("drag_c_d", cfg.CHAMP.C_D)), cfg.CHAMP.C_D)
+        or not np.isclose(float(st.session_state.get("drag_cax", cfg.CHAMP.CAX)), cfg.CHAMP.CAX)
+        or not np.isclose(float(st.session_state.get("drag_cay", cfg.CHAMP.CAY)), cfg.CHAMP.CAY)
+        or not np.isclose(float(st.session_state.get("drag_mass", cfg.CHAMP.MASS)), cfg.CHAMP.MASS)
+        or st.session_state.get("opt_segment_params") is not None
     )
+    differs_from_factory = (
+        not np.isclose(cfg.DENSITY_SCALE, cfg.FACTORY_DEFAULTS["DENSITY_SCALE"])
+        or not np.isclose(cfg.DENSITY_OFFSET, cfg.FACTORY_DEFAULTS["DENSITY_OFFSET"])
+        or not np.isclose(cfg.CHAMP_C_D, cfg.FACTORY_DEFAULTS["CHAMP_C_D"])
+        or not np.isclose(cfg.CHAMP_AREA, cfg.FACTORY_DEFAULTS["CHAMP_AREA"])
+        or not np.isclose(cfg.CHAMP_MASS, cfg.FACTORY_DEFAULTS["CHAMP_MASS"])
+        or not np.isclose(cfg.CHAMP_ALTITUDE_OFFSET, cfg.FACTORY_DEFAULTS["CHAMP_ALTITUDE_OFFSET"])
+        or cfg.CHAMP_SEGMENT_PARAMS is not None
+        or not np.isclose(cfg.CHAMP.C_D, cfg.FACTORY_DEFAULTS["DRAG_C_D"])
+        or not np.isclose(cfg.CHAMP.CAY, cfg.FACTORY_DEFAULTS["DRAG_CAY"])
+    )
+
+    with bake_col:
+        if cfg.SHOW_OPTIMIZER_CONTROLS:
+            if st.button(
+                "Bake optimised values permanently & reload",
+                type="primary",
+                disabled=not any_custom_constants,
+                help="Write active optimised constants into champ/config.py, recompute outputs/density_results.csv, and reload all metrics.",
+                key="btn_bake_constants",
+            ):
+                bake_session_constants_and_reload()
+
     with reset_all_col:
-        if any_custom_constants:
-            if st.button("Reset all constants to defaults", key="btn_reset_all_constants"):
-                for key in (
-                    "opt_density_scale",
-                    "opt_density_offset",
-                    "opt_density_result",
-                    "opt_champ_c_d",
-                    "opt_champ_area",
-                    "opt_champ_mass",
-                    "opt_drag_result",
-                    "opt_decay_c_d",
-                    "opt_decay_area",
-                    "opt_decay_mass",
-                    "opt_decay_result",
-                    "drag_c_d",
-                    "drag_cax",
-                    "drag_cay",
-                    "drag_mass",
-                ):
-                    st.session_state.pop(key, None)
-                st.rerun()
+        if cfg.SHOW_OPTIMIZER_CONTROLS:
+            if any_custom_constants:
+                if st.button("Reset all constants to defaults", key="btn_reset_all_constants"):
+                    for key in TEMP_CONSTANT_KEYS:
+                        st.session_state.pop(key, None)
+                    st.rerun()
+            elif differs_from_factory:
+                if st.button("Restore factory defaults", key="btn_restore_factory_defaults"):
+                    with st.spinner("Restoring factory defaults in champ/config.py and recomputing…"):
+                        cfg.save_config_constants(
+                            density_scale=cfg.FACTORY_DEFAULTS["DENSITY_SCALE"],
+                            density_offset=cfg.FACTORY_DEFAULTS["DENSITY_OFFSET"],
+                            champ_c_d=cfg.FACTORY_DEFAULTS["CHAMP_C_D"],
+                            champ_area=cfg.FACTORY_DEFAULTS["CHAMP_AREA"],
+                            champ_mass=cfg.FACTORY_DEFAULTS["CHAMP_MASS"],
+                            altitude_offset=cfg.FACTORY_DEFAULTS["CHAMP_ALTITUDE_OFFSET"],
+                            segment_params=cfg.FACTORY_DEFAULTS["CHAMP_SEGMENT_PARAMS"],
+                            drag_c_d=cfg.FACTORY_DEFAULTS["DRAG_C_D"],
+                            drag_cay=cfg.FACTORY_DEFAULTS["DRAG_CAY"],
+                        )
+                        recompute_and_save_all()
+                    for key in TEMP_CONSTANT_KEYS:
+                        st.session_state.pop(key, None)
+                    st.session_state["bake_notice"] = (
+                        "Restored factory defaults in champ/config.py and recomputed outputs/density_results.csv."
+                    )
+                    st.rerun()
 
     raw_density_data = data
     active_density_scale = float(st.session_state.get("opt_density_scale", 1.0))
@@ -461,6 +531,21 @@ if has_density_comparison or has_altitude_comparison or has_drag_comparison:
         not np.isclose(active_density_scale, 1.0) or not np.isclose(active_density_offset, 0.0)
     ):
         data = apply_density_constants(data, active_density_scale, active_density_offset)
+        if has_drag_comparison:
+            data = add_drag_columns(
+                data,
+                c_d=cfg.CHAMP.C_D,
+                cax=cfg.CHAMP.CAX,
+                cay=cfg.CHAMP.CAY,
+                mass=cfg.CHAMP.MASS,
+            )
+        if has_altitude_comparison:
+            data = add_altitude_simulation(
+                data,
+                c_d=cfg.CHAMP_C_D,
+                area=cfg.CHAMP_AREA,
+                mass=cfg.CHAMP_MASS,
+            )
         chart_frame = sample_series_frame(
             data, axis_is_date, interval_size, interval_unit, points_per_interval
         )

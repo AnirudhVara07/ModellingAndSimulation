@@ -186,6 +186,8 @@ def solve_altitude(
     c_d=CHAMP_C_D,
     area=CHAMP_AREA,
     mass=CHAMP_MASS,
+    altitude_offset=0.0,
+    segment_params=None,
 ):
     """Return elapsed seconds and altitude in metres, optionally including orbital oscillations."""
     data = normalize_columns(data)
@@ -205,6 +207,8 @@ def solve_altitude(
         area,
         mass,
         initial_error,
+        altitude_offset=altitude_offset,
+        segment_params=segment_params,
     )
 
 
@@ -220,10 +224,51 @@ def _solve_prepared(
     area,
     mass,
     initial_error=0.0,
+    altitude_offset=0.0,
+    segment_params=None,
 ):
+    if segment_params:
+        t_series = data[TIME_COL]
+        out_times = (t_series - t_series.iloc[0]).dt.total_seconds().to_numpy(dtype=float)
+        out_heights = np.full(len(data), np.nan, dtype=float)
+        filled = False
+        for seg in segment_params:
+            t_start = pd.Timestamp(seg["start"])
+            t_end = pd.Timestamp(seg["end"])
+            mask = ((t_series >= t_start) & (t_series <= t_end)).to_numpy() & np.isnan(out_heights)
+            seg_df = data.loc[mask]
+            if len(seg_df) < 2:
+                continue
+            seg_forcing = prepare_forcing(seg_df, density_col, tau, sigma, seed, (), initial_error)
+            seg_times = seg_forcing[0]
+            seg_h_mean = integrate_mean_altitude(
+                seg_forcing,
+                float(seg.get("c_d", c_d)),
+                area,
+                mass,
+            ) + float(seg.get("offset_m", 0.0))
+            if include_oscillations:
+                lat_deg = (
+                    pd.to_numeric(seg_df[LATITUDE_COL], errors="coerce").to_numpy()
+                    if LATITUDE_COL in seg_df.columns
+                    else None
+                )
+                e_t = FINAL_ECCENTRICITY + (INITIAL_ECCENTRICITY - FINAL_ECCENTRICITY) * np.exp(
+                    -seg_times / (1.5 * 365.25 * 86_400.0)
+                )
+                seg_h = add_orbital_oscillations(
+                    seg_times, seg_h_mean, eccentricity=e_t, lat_deg=lat_deg
+                )
+            else:
+                seg_h = seg_h_mean
+            out_heights[mask] = seg_h
+            filled = True
+        if filled:
+            return out_times, out_heights
+
     forcing = prepare_forcing(data, density_col, tau, sigma, seed, maneuvers, initial_error)
     times = forcing[0]
-    h_mean = integrate_mean_altitude(forcing, c_d, area, mass)
+    h_mean = integrate_mean_altitude(forcing, c_d, area, mass) + float(altitude_offset)
     if not include_oscillations:
         return times, h_mean
     lat_deg = (
@@ -257,6 +302,8 @@ def add_altitude_simulation(
     c_d: float = CHAMP_C_D,
     area: float = CHAMP_AREA,
     mass: float = CHAMP_MASS,
+    altitude_offset: float = 0.0,
+    segment_params=None,
 ) -> pd.DataFrame:
     """Append simulated altitude columns from model-predicted and CHAMP observed densities."""
     output = normalize_columns(data)
@@ -271,8 +318,21 @@ def add_altitude_simulation(
         valid = prepare_altitude_data(output, density_col, parsed_times=parsed_times)
         if len(valid) < 2:
             continue
+        use_segments = segment_params if density_col == PREDICTED_DENSITY_COL else None
+        use_offset = altitude_offset if density_col == PREDICTED_DENSITY_COL else 0.0
         _, altitudes = _solve_prepared(
-            valid, density_col, tau, sigma, seed, maneuvers, include_oscillations, c_d, area, mass
+            valid,
+            density_col,
+            tau,
+            sigma,
+            seed,
+            maneuvers,
+            include_oscillations,
+            c_d,
+            area,
+            mass,
+            altitude_offset=use_offset,
+            segment_params=use_segments,
         )
         heights = parsed_times.map(pd.Series(altitudes, index=valid[TIME_COL]))
         if density_col == OBSERVED_DENSITY_COL and SIMULATED_ALTITUDE_COL in output:

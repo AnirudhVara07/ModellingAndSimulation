@@ -275,3 +275,112 @@ def optimize_density_constant(frame: pd.DataFrame, target: str = "scale") -> dic
         "best_rmse": best_rmse,
         "baseline_rmse": baseline_rmse,
     }
+
+
+def optimize_altitude_ab_segments(
+    data: pd.DataFrame,
+    c_d: float = CHAMP_C_D,
+    c_d_min: float = 0.5,
+    c_d_max: float = 6.0,
+    area: float = CHAMP_AREA,
+    mass: float = CHAMP_MASS,
+    density_column: str = PREDICTED_DENSITY_COL,
+    tau: float = DEFAULT_TAU,
+    sigma: float = DEFAULT_SIGMA,
+    seed: int = DEFAULT_SEED,
+    maneuvers=CHAMP_MANEUVERS,
+    progress_callback=None,
+) -> dict:
+    """Re-optimise a = CHAMP_C_D and b = altitude offset (m) for each section between maneuvers."""
+    norm = normalize_columns(data)
+    density_col = friendly_column_name(density_column)
+    valid = prepare_altitude_data(norm, density_col)
+    if len(valid) < 2:
+        raise ValueError("Need at least two valid rows to optimize sectional a & b.")
+
+    t_min = valid[TIME_COL].iloc[0]
+    t_max = valid[TIME_COL].iloc[-1]
+    cuts = sorted(
+        pd.Timestamp(date_str)
+        for date_str, _ in (maneuvers or ())
+        if t_min < pd.Timestamp(date_str) < t_max
+    )
+    boundaries = [t_min, *cuts, t_max]
+    n_passes = 6
+    n_pts = 15
+    total_steps = (len(boundaries) - 1) * n_passes * n_pts
+    step = 0
+
+    segments: list[dict] = []
+    stitched_err_sq: list[np.ndarray] = []
+    baseline_err_sq: list[np.ndarray] = []
+
+    for idx in range(len(boundaries) - 1):
+        t_start = boundaries[idx]
+        t_end = boundaries[idx + 1]
+        if idx < len(boundaries) - 2:
+            seg_df = valid[(valid[TIME_COL] >= t_start) & (valid[TIME_COL] < t_end)]
+        else:
+            seg_df = valid[(valid[TIME_COL] >= t_start) & (valid[TIME_COL] <= t_end)]
+        if len(seg_df) < 2:
+            step += n_passes * n_pts
+            continue
+
+        seg_forcing = prepare_forcing(seg_df, density_col, tau, sigma, seed, ())
+        h_obs = pd.to_numeric(seg_df[ALTITUDE_COL], errors="coerce").to_numpy(dtype=float)
+
+        h_base = integrate_mean_altitude(seg_forcing, c_d, area, mass)
+        baseline_err_sq.append((h_base - h_obs) ** 2)
+
+        lo, hi = float(c_d_min), float(c_d_max)
+        best_a = float(f"{c_d:.5g}")
+        best_b = 0.0
+        best_rmse = float("inf")
+        best_err_sq = (h_base - h_obs) ** 2
+
+        for _ in range(n_passes):
+            candidates = np.linspace(lo, hi, n_pts)
+            for cand in candidates:
+                a_val = float(f"{cand:.5g}")
+                h_ode = integrate_mean_altitude(seg_forcing, a_val, area, mass)
+                b_raw = float(np.mean(h_obs - h_ode))
+                b_val = float(f"{b_raw:.5g}")
+                err_sq = (h_ode + b_val - h_obs) ** 2
+                rmse = float(np.sqrt(np.mean(err_sq)))
+                if rmse < best_rmse:
+                    best_rmse = rmse
+                    best_a = a_val
+                    best_b = b_val
+                    best_err_sq = err_sq
+                step += 1
+                if progress_callback is not None and (step % 5 == 0 or step == total_steps):
+                    progress_callback(min(step, total_steps), total_steps)
+            span = (hi - lo) / max(n_pts - 1, 1) * 2.0
+            lo = max(float(c_d_min), best_a - span)
+            hi = min(float(c_d_max), best_a + span)
+
+        stitched_err_sq.append(best_err_sq)
+        label = f"Section {len(segments) + 1}"
+        segments.append(
+            {
+                "label": label,
+                "start": str(seg_df[TIME_COL].iloc[0]),
+                "end": str(seg_df[TIME_COL].iloc[-1]),
+                "c_d": best_a,
+                "offset_m": best_b,
+                "rmse_m": best_rmse,
+                "rows": int(len(seg_df)),
+            }
+        )
+
+    if not segments:
+        raise ValueError("No valid maneuver sections found in the selected range.")
+
+    overall_rmse = float(np.sqrt(np.mean(np.concatenate(stitched_err_sq))))
+    baseline_rmse = float(np.sqrt(np.mean(np.concatenate(baseline_err_sq))))
+    return {
+        "segments": segments,
+        "overall_rmse_m": overall_rmse,
+        "baseline_rmse_m": baseline_rmse,
+        "summary_df": pd.DataFrame(segments),
+    }

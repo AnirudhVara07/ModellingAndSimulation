@@ -14,6 +14,7 @@ from champ.columns import (
     friendly_column_name,
     make_readable_csv,
 )
+from champ import config as cfg
 from champ.config import (
     DEFAULT_COMBINED_FIELDS,
     DEFAULT_DATA_ROOT,
@@ -136,7 +137,11 @@ def run_models(
     """Run CH-Therm-2018 density, atmospheric drag, and altitude decay models on CHAMP data."""
     if show_progress:
         progress(20, "Density")
-    results = run_density_simulation(processed_data)
+    results = run_density_simulation(
+        processed_data,
+        density_scale=cfg.DENSITY_SCALE,
+        density_offset=cfg.DENSITY_OFFSET,
+    )
     if results.empty:
         raise ValueError(
             "No rows remained after filtering to the CH-Therm-2018 valid range "
@@ -144,10 +149,26 @@ def run_models(
         )
     if show_progress:
         progress(40, "Drag acceleration")
-    results = add_drag_columns(results)
+    results = add_drag_columns(
+        results,
+        c_d=cfg.CHAMP.C_D,
+        cax=cfg.CHAMP.CAX,
+        cay=cfg.CHAMP.CAY,
+        mass=cfg.CHAMP.MASS,
+    )
     if show_progress:
         progress(60, "Altitude decay")
-    results = add_altitude_simulation(results, tau=tau, sigma=sigma, seed=seed)
+    results = add_altitude_simulation(
+        results,
+        tau=tau,
+        sigma=sigma,
+        seed=seed,
+        c_d=cfg.CHAMP_C_D,
+        area=cfg.CHAMP_AREA,
+        mass=cfg.CHAMP_MASS,
+        altitude_offset=cfg.CHAMP_ALTITUDE_OFFSET,
+        segment_params=cfg.CHAMP_SEGMENT_PARAMS,
+    )
     return make_readable_csv(results)
 
 

@@ -16,20 +16,18 @@ from champ.columns import (
     PREDICTED_DRAG_COL,
     SIMULATED_ALTITUDE_COL,
 )
-from champ.config import (
-    CHAMP,
-    CHAMP_AREA,
-    CHAMP_C_D,
-    CHAMP_MASS,
-    MAX_STATISTICS_PCT_ERROR,
-)
+from champ import config as cfg
+from champ.config import MAX_STATISTICS_PCT_ERROR
 from champ.drag import add_drag_columns
 from champ.optimisation import (
+    optimize_altitude_ab_segments,
     optimize_cumulative_decay,
     optimize_density_constant,
     optimize_drag_parameters,
 )
+from champ.pipeline import has_required_model_columns, run_models, select_model_fields
 from champ.simulation import (
+    compute_altitude_statistics,
     compute_drag_statistics,
     filter_by_percentage_error,
 )
@@ -42,12 +40,118 @@ from champ.view_data import (
 )
 
 
+TEMP_CONSTANT_KEYS = (
+    "opt_density_scale",
+    "opt_density_offset",
+    "opt_density_result",
+    "opt_champ_c_d",
+    "opt_champ_area",
+    "opt_champ_mass",
+    "opt_drag_result",
+    "opt_segment_params",
+    "opt_segment_result",
+    "opt_decay_c_d",
+    "opt_decay_area",
+    "opt_decay_mass",
+    "opt_decay_result",
+    "drag_c_d",
+    "drag_cax",
+    "drag_cay",
+    "drag_mass",
+)
+
+
+def recompute_and_save_all() -> None:
+    """Re-run the full model pipeline using current champ.config values and clear cache."""
+    if cfg.DEFAULT_PROCESSED_CSV.is_file():
+        modeled = run_models(pd.read_csv(cfg.DEFAULT_PROCESSED_CSV))
+        cfg.DEFAULT_RESULTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+        modeled.to_csv(cfg.DEFAULT_RESULTS_CSV, index=False)
+        if st.session_state.get("explorer_model_frame") is not None:
+            st.session_state["explorer_model_frame"] = modeled
+    if st.session_state.get("live_archive_frame") is not None:
+        raw_live = st.session_state["live_archive_frame"]
+        if has_required_model_columns(raw_live):
+            st.session_state["live_archive_frame"] = run_models(select_model_fields(raw_live))
+    st.cache_data.clear()
+
+
+def bake_session_constants_and_reload() -> None:
+    """Persist all modified session constants to champ/config.py, recompute outputs, and rerun."""
+    opt_scale = float(st.session_state.get("opt_density_scale", 1.0))
+    opt_offset = float(st.session_state.get("opt_density_offset", 0.0))
+    new_density_scale = float(f"{cfg.DENSITY_SCALE * opt_scale:.5g}")
+    new_density_offset = cfg.DENSITY_OFFSET + opt_offset
+
+    alt_cd = float(st.session_state.get("opt_champ_c_d", cfg.CHAMP_C_D))
+    dec_cd = float(st.session_state.get("opt_decay_c_d", cfg.CHAMP_C_D))
+    new_champ_c_d = (
+        alt_cd
+        if not np.isclose(alt_cd, cfg.CHAMP_C_D)
+        else dec_cd
+        if not np.isclose(dec_cd, cfg.CHAMP_C_D)
+        else cfg.CHAMP_C_D
+    )
+
+    alt_area = float(st.session_state.get("opt_champ_area", cfg.CHAMP_AREA))
+    drg_cax = float(st.session_state.get("drag_cax", cfg.CHAMP.CAX))
+    dec_area = float(st.session_state.get("opt_decay_area", cfg.CHAMP_AREA))
+    new_champ_area = (
+        alt_area
+        if not np.isclose(alt_area, cfg.CHAMP_AREA)
+        else drg_cax
+        if not np.isclose(drg_cax, cfg.CHAMP.CAX)
+        else dec_area
+        if not np.isclose(dec_area, cfg.CHAMP_AREA)
+        else cfg.CHAMP_AREA
+    )
+
+    alt_mass = float(st.session_state.get("opt_champ_mass", cfg.CHAMP_MASS))
+    drg_mass = float(st.session_state.get("drag_mass", cfg.CHAMP.MASS))
+    dec_mass = float(st.session_state.get("opt_decay_mass", cfg.CHAMP_MASS))
+    new_champ_mass = (
+        alt_mass
+        if not np.isclose(alt_mass, cfg.CHAMP_MASS)
+        else drg_mass
+        if not np.isclose(drg_mass, cfg.CHAMP.MASS)
+        else dec_mass
+        if not np.isclose(dec_mass, cfg.CHAMP_MASS)
+        else cfg.CHAMP_MASS
+    )
+
+    drg_cd = float(st.session_state.get("drag_c_d", cfg.CHAMP.C_D))
+    new_drag_c_d = drg_cd if not np.isclose(drg_cd, cfg.CHAMP.C_D) else cfg.CHAMP.C_D
+    drg_cay = float(st.session_state.get("drag_cay", cfg.CHAMP.CAY))
+    new_drag_cay = drg_cay if not np.isclose(drg_cay, cfg.CHAMP.CAY) else cfg.CHAMP.CAY
+
+    with st.spinner("Baking constants into champ/config.py and recomputing all metrics…"):
+        updated = cfg.save_config_constants(
+            density_scale=new_density_scale,
+            density_offset=new_density_offset,
+            champ_c_d=new_champ_c_d,
+            champ_area=new_champ_area,
+            champ_mass=new_champ_mass,
+            drag_c_d=new_drag_c_d,
+            drag_cay=new_drag_cay,
+        )
+        recompute_and_save_all()
+    for key in TEMP_CONSTANT_KEYS:
+        st.session_state.pop(key, None)
+    summary = ", ".join(f"{k}={v:.5g}" for k, v in updated.items())
+    st.session_state["bake_notice"] = (
+        f"Baked permanently into champ/config.py and reloaded outputs/density_results.csv ({summary})."
+    )
+    st.rerun()
+
+
 def render_density_constant_fixer(section_key: str, source_df: pd.DataFrame) -> None:
     """Render shared optimize/reset controls for predicted density scale and bias offset."""
+    if not cfg.SHOW_OPTIMIZER_CONTROLS:
+        return
     cur_scale = float(st.session_state.get("opt_density_scale", 1.0))
     cur_offset = float(st.session_state.get("opt_density_offset", 0.0))
     is_default = np.isclose(cur_scale, 1.0) and np.isclose(cur_offset, 0.0)
-    with st.expander("Density constants (optimize / reset)", expanded=False):
+    with st.expander("Density constants (optimize / reset)", expanded=not is_default):
         dc_cols = st.columns([1.4, 1.2, 1.1, 2.3])
         with dc_cols[0]:
             choice = st.selectbox(
@@ -77,6 +181,13 @@ def render_density_constant_fixer(section_key: str, source_df: pd.DataFrame) -> 
             st.caption(
                 f"Active: `Scale = {cur_scale:.5g}` · `Offset = {cur_offset:.5g} kg/m³`{rmse_txt}"
             )
+        if not is_default:
+            if st.button(
+                "Bake permanently & reload",
+                type="primary",
+                key=f"btn_bake_density_{section_key}",
+            ):
+                bake_session_constants_and_reload()
         if opt_btn:
             try:
                 tgt = "scale" if choice == "Density scale factor" else "offset"
@@ -222,6 +333,79 @@ def render_density(chart_frame, raw_density_data, axis_is_date, axis_label):
 def render_validation(data, raw_density_data, span_days, axis_is_date, axis_label):
     x_type = "temporal" if axis_is_date else "quantitative"
     x_tooltip = alt.Tooltip("_viewer_x:T" if axis_is_date else "_viewer_x:Q", title=axis_label)
+
+    if ALTITUDE_COL in data.columns and SIMULATED_ALTITUDE_COL in data.columns:
+        st.markdown("#### Final Model Validation: Orbital Altitude Statistics")
+        cur_cd = float(st.session_state.get("opt_champ_c_d", cfg.CHAMP_C_D))
+        cur_area = float(st.session_state.get("opt_champ_area", cfg.CHAMP_AREA))
+        cur_mass = float(st.session_state.get("opt_champ_mass", cfg.CHAMP_MASS))
+        cur_segments = st.session_state.get("opt_segment_params", cfg.CHAMP_SEGMENT_PARAMS)
+        if (
+            cur_segments is not None
+            or not np.isclose(cur_cd, cfg.CHAMP_C_D)
+            or not np.isclose(cur_area, cfg.CHAMP_AREA)
+            or not np.isclose(cur_mass, cfg.CHAMP_MASS)
+        ):
+            alt_eval = add_altitude_simulation(
+                data,
+                c_d=cur_cd,
+                area=cur_area,
+                mass=cur_mass,
+                altitude_offset=cfg.CHAMP_ALTITUDE_OFFSET,
+                segment_params=cur_segments,
+            )
+        else:
+            alt_eval = data
+
+        alt_stats = compute_altitude_statistics(alt_eval)
+        if alt_stats["count"] > 0:
+            ak1 = st.columns(4)
+            ak2 = st.columns(4)
+            ak1[0].metric("CHAMP mean altitude", f"{alt_stats['mean_obs_km']:.2f} km")
+            ak1[1].metric(
+                "Our model mean altitude",
+                f"{alt_stats['mean_pred_km']:.2f} km",
+                delta=f"{alt_stats['bias_km']:+.2f} km",
+            )
+            ak1[2].metric(
+                "Altitude RMSE / MAE",
+                f"{alt_stats['rmse_km']:.2f} km",
+                delta=f"MAE {alt_stats['mae_km']:.2f} km",
+                delta_color="off",
+            )
+            ak1[3].metric(
+                "Altitude correlation (r)",
+                f"{alt_stats['corr']:.3f}" if np.isfinite(alt_stats["corr"]) else "N/A",
+            )
+
+            ak2[0].metric(
+                "Altitude MAPE / MPE",
+                f"{alt_stats['mape']:.2f}%" if np.isfinite(alt_stats["mape"]) else "N/A",
+                delta=f"MPE {alt_stats['mpe']:+.2f}%" if np.isfinite(alt_stats["mpe"]) else None,
+                delta_color="off",
+            )
+            ak2[1].metric(
+                "Mean altitude error (bias)",
+                f"{alt_stats['bias_m']:+.0f} m",
+                delta=f"{alt_stats['bias_pct']:+.2f}%" if np.isfinite(alt_stats["bias_pct"]) else None,
+                delta_color="off",
+            )
+            ak2[2].metric(
+                "Coefficient of determination (R²)",
+                f"{alt_stats['r2']:.3f}" if np.isfinite(alt_stats["r2"]) else "N/A",
+            )
+            ak2[3].metric(
+                "Final altitude error",
+                f"{alt_stats['end_error_km']:+.2f} km",
+                delta=f"Decay {alt_stats['pred_decay_km']:+.1f} vs {alt_stats['obs_decay_km']:+.1f} km",
+                delta_color="off",
+            )
+            st.caption(
+                f"Computed across {alt_stats['count']:,} valid paired rows using "
+                f"C_D = {cur_cd:.5g}, Area = {cur_area:.5g} m², Mass = {cur_mass:.5g} kg."
+            )
+        st.divider()
+
     render_density_constant_fixer("model_validation", raw_density_data)
     val_cropped = filter_by_percentage_error(data, MAX_STATISTICS_PCT_ERROR)
     if val_cropped.empty:
@@ -657,100 +841,229 @@ def render_altitude(
         key="alt_show_only_means",
     )
 
-    active_c_d = float(st.session_state.get("opt_champ_c_d", CHAMP_C_D))
-    active_area = float(st.session_state.get("opt_champ_area", CHAMP_AREA))
-    active_mass = float(st.session_state.get("opt_champ_mass", CHAMP_MASS))
+    active_c_d = float(st.session_state.get("opt_champ_c_d", cfg.CHAMP_C_D))
+    active_area = float(st.session_state.get("opt_champ_area", cfg.CHAMP_AREA))
+    active_mass = float(st.session_state.get("opt_champ_mass", cfg.CHAMP_MASS))
     is_default_drag = (
-        np.isclose(active_c_d, CHAMP_C_D)
-        and np.isclose(active_area, CHAMP_AREA)
-        and np.isclose(active_mass, CHAMP_MASS)
+        np.isclose(active_c_d, cfg.CHAMP_C_D)
+        and np.isclose(active_area, cfg.CHAMP_AREA)
+        and np.isclose(active_mass, cfg.CHAMP_MASS)
     )
-    opt_cols = st.columns([1.2, 1.3, 1.1, 2.4])
-    with opt_cols[0]:
-        opt_target_label = st.selectbox(
-            "Constant to optimize",
-            ["CHAMP_C_D", "CHAMP_MASS", "CHAMP_AREA"],
-            index=0,
-            key="opt_target_select",
-        )
-    with opt_cols[1]:
-        opt_clicked = st.button(
-            "Optimize selected constant",
-            type="primary",
-            key="btn_optimize_drag_params",
-        )
-    with opt_cols[2]:
-        if st.button(
-            "Reset altitude constants",
-            key="btn_reset_drag_params",
-            disabled=is_default_drag,
-        ):
-            st.session_state.pop("opt_champ_c_d", None)
-            st.session_state.pop("opt_champ_area", None)
-            st.session_state.pop("opt_champ_mass", None)
-            st.session_state.pop("opt_drag_result", None)
+    opt_clicked = False
+    set_cd_clicked = False
+    seg_opt_clicked = False
+    seg_bake_clicked = False
+    stored_opt = st.session_state.get("opt_drag_result")
+    active_segments = st.session_state.get("opt_segment_params", cfg.CHAMP_SEGMENT_PARAMS)
+
+    if cfg.SHOW_OPTIMIZER_CONTROLS:
+        opt_cols = st.columns([1.1, 1.2, 1.2, 1.0, 2.0])
+        with opt_cols[0]:
+            opt_target_label = st.selectbox(
+                "Constant to optimize",
+                ["CHAMP_C_D", "CHAMP_MASS", "CHAMP_AREA"],
+                index=0,
+                key="opt_target_select",
+            )
+        with opt_cols[1]:
+            opt_clicked = st.button(
+                "Optimize selected constant",
+                type="primary",
+                key="btn_optimize_drag_params",
+            )
+        with opt_cols[2]:
+            set_cd_clicked = st.button(
+                "Set Cd to optimal",
+                type="primary",
+                key="btn_set_cd_optimal",
+                help="Optimise Cd on orbital altitude, save it permanently to champ/config.py, and recalculate all statistics and validation.",
+            )
+        with opt_cols[3]:
+            if st.button(
+                "Reset altitude constants",
+                key="btn_reset_drag_params",
+                disabled=is_default_drag,
+            ):
+                st.session_state.pop("opt_champ_c_d", None)
+                st.session_state.pop("opt_champ_area", None)
+                st.session_state.pop("opt_champ_mass", None)
+                st.session_state.pop("opt_drag_result", None)
+                st.rerun()
+
+        target_map = {
+            "CHAMP_C_D": "c_d",
+            "CHAMP_MASS": "mass",
+            "CHAMP_AREA": "area",
+        }
+        if opt_clicked:
+            opt_target = target_map[opt_target_label]
+            progress_bar = st.progress(0.0, text=f"Optimizing {opt_target_label}…")
+            try:
+                opt_result = optimize_drag_parameters(
+                    data.drop(columns=["_viewer_x"], errors="ignore"),
+                    target=opt_target,
+                    c_d=active_c_d,
+                    area=active_area,
+                    mass=active_mass,
+                    progress_callback=lambda step, total: progress_bar.progress(
+                        step / max(total, 1),
+                        text=f"Optimizing {opt_target_label}… ({step}/{total})",
+                    ),
+                )
+                st.session_state["opt_champ_c_d"] = opt_result["best_c_d"]
+                st.session_state["opt_champ_area"] = opt_result["best_area"]
+                st.session_state["opt_champ_mass"] = opt_result["best_mass"]
+                st.session_state["opt_drag_result"] = opt_result
+                active_c_d = opt_result["best_c_d"]
+                active_area = opt_result["best_area"]
+                active_mass = opt_result["best_mass"]
+                is_default_drag = False
+                progress_bar.empty()
+                st.success(
+                    f"Best `{opt_target_label} = {opt_result['best_value']:.5g}` — "
+                    f"Active: `C_D = {active_c_d:.5g}`, "
+                    f"`Area = {active_area:.5g} m²`, "
+                    f"`Mass = {active_mass:.5g} kg` · "
+                    f"RMSE {opt_result['best_rmse_m']:,.1f} m "
+                    f"(baseline {opt_result['baseline_rmse_m']:,.1f} m)."
+                )
+            except Exception as error:
+                progress_bar.empty()
+                st.error(f"Optimization failed: {error}")
+
+        stored_opt = st.session_state.get("opt_drag_result")
+        if set_cd_clicked:
+            try:
+                if stored_opt is not None and stored_opt.get("target") == "c_d":
+                    best_cd = float(stored_opt["best_c_d"])
+                else:
+                    progress_bar = st.progress(0.0, text="Optimizing CHAMP_C_D on orbital altitude…")
+                    opt_result = optimize_drag_parameters(
+                        data.drop(columns=["_viewer_x"], errors="ignore"),
+                        target="c_d",
+                        c_d=active_c_d,
+                        area=active_area,
+                        mass=active_mass,
+                        progress_callback=lambda step, total: progress_bar.progress(
+                            step / max(total, 1),
+                            text=f"Optimizing CHAMP_C_D on orbital altitude… ({step}/{total})",
+                        ),
+                    )
+                    progress_bar.empty()
+                    best_cd = float(opt_result["best_c_d"])
+
+                with st.spinner(
+                    f"Setting Cd to {best_cd:.5g} in champ/config.py and recalculating all statistics and validation…"
+                ):
+                    cfg.save_config_constants(champ_c_d=best_cd, drag_c_d=best_cd)
+                    recompute_and_save_all()
+                for key in (
+                    "opt_champ_c_d",
+                    "opt_decay_c_d",
+                    "drag_c_d",
+                    "opt_drag_result",
+                    "opt_decay_result",
+                ):
+                    st.session_state.pop(key, None)
+                st.session_state["bake_notice"] = (
+                    f"Set Cd to optimal ({best_cd:.5g}) in champ/config.py and recalculated all statistics and validation."
+                )
+                st.rerun()
+            except Exception as error:
+                st.error(f"Failed to set Cd to optimal: {error}")
+
+        with opt_cols[4]:
+            rmse_note = f" · RMSE {stored_opt['best_rmse_m']:,.1f} m" if stored_opt is not None else ""
+            st.caption(
+                f"Active: `C_D = {active_c_d:.5g}` · "
+                f"`Area = {active_area:.5g} m²` · "
+                f"`Mass = {active_mass:.5g} kg`{rmse_note}"
+            )
+
+        if stored_opt is not None and isinstance(stored_opt.get("results"), pd.DataFrame):
+            with st.expander(
+                f"Top 5 {stored_opt.get('target', 'c_d').upper()} optimization results",
+                expanded=False,
+            ):
+                st.dataframe(stored_opt["results"].head(5), hide_index=True, width="stretch")
+
+        # --- Per-maneuver-section a (C_D) & b (altitude offset m) optimizer ---
+        seg_cols = st.columns([1.8, 1.5, 1.1])
+        with seg_cols[0]:
+            seg_opt_clicked = st.button(
+                "Optimize a (Cd) & b (offset) per maneuver section",
+                type="primary",
+                key="btn_opt_ab_segments",
+                help="Re-optimises a = CHAMP_C_D and b = altitude offset (m) separately for every section between CHAMP maneuvers.",
+            )
+        with seg_cols[1]:
+            seg_bake_clicked = st.button(
+                "Set sectional a & b to optimal (bake)",
+                type="primary",
+                key="btn_bake_ab_segments",
+                disabled=active_segments is None,
+                help="Saves the per-section a (Cd) and b (offset) values permanently to champ/config.py and recalculates all stats.",
+            )
+        with seg_cols[2]:
+            if st.button(
+                "Reset sectional a & b",
+                key="btn_reset_ab_segments",
+                disabled=active_segments is None,
+            ):
+                st.session_state.pop("opt_segment_params", None)
+                st.session_state.pop("opt_segment_result", None)
+                st.rerun()
+
+        if seg_opt_clicked:
+            progress_bar = st.progress(0.0, text="Optimizing a (Cd) & b (offset) per section…")
+            try:
+                seg_res = optimize_altitude_ab_segments(
+                    data.drop(columns=["_viewer_x"], errors="ignore"),
+                    c_d=active_c_d,
+                    area=active_area,
+                    mass=active_mass,
+                    progress_callback=lambda step, total: progress_bar.progress(
+                        step / max(total, 1),
+                        text=f"Optimizing a (Cd) & b (offset) per section… ({step}/{total})",
+                    ),
+                )
+                st.session_state["opt_segment_params"] = seg_res["segments"]
+                st.session_state["opt_segment_result"] = seg_res
+                progress_bar.empty()
+                st.rerun()
+            except Exception as error:
+                progress_bar.empty()
+                st.error(f"Sectional a & b optimization failed: {error}")
+
+        if seg_bake_clicked and active_segments is not None:
+            with st.spinner("Baking sectional a & b into champ/config.py and recomputing all metrics…"):
+                cfg.save_config_constants(segment_params=active_segments)
+                recompute_and_save_all()
+            st.session_state.pop("opt_segment_params", None)
+            st.session_state.pop("opt_segment_result", None)
+            st.session_state["bake_notice"] = (
+                f"Baked {len(active_segments)} maneuver sections (a = Cd, b = offset m) into champ/config.py and recalculated all stats."
+            )
             st.rerun()
 
-    target_map = {
-        "CHAMP_C_D": "c_d",
-        "CHAMP_MASS": "mass",
-        "CHAMP_AREA": "area",
-    }
-    if opt_clicked:
-        opt_target = target_map[opt_target_label]
-        progress_bar = st.progress(0.0, text=f"Optimizing {opt_target_label}…")
-        try:
-            opt_result = optimize_drag_parameters(
-                data.drop(columns=["_viewer_x"], errors="ignore"),
-                target=opt_target,
-                c_d=active_c_d,
-                area=active_area,
-                mass=active_mass,
-                progress_callback=lambda step, total: progress_bar.progress(
-                    step / max(total, 1),
-                    text=f"Optimizing {opt_target_label}… ({step}/{total})",
-                ),
-            )
-            st.session_state["opt_champ_c_d"] = opt_result["best_c_d"]
-            st.session_state["opt_champ_area"] = opt_result["best_area"]
-            st.session_state["opt_champ_mass"] = opt_result["best_mass"]
-            st.session_state["opt_drag_result"] = opt_result
-            active_c_d = opt_result["best_c_d"]
-            active_area = opt_result["best_area"]
-            active_mass = opt_result["best_mass"]
-            is_default_drag = False
-            progress_bar.empty()
-            st.success(
-                f"Best `{opt_target_label} = {opt_result['best_value']:.5g}` — "
-                f"Active: `C_D = {active_c_d:.5g}`, "
-                f"`Area = {active_area:.5g} m²`, "
-                f"`Mass = {active_mass:.5g} kg` · "
-                f"RMSE {opt_result['best_rmse_m']:,.1f} m "
-                f"(baseline {opt_result['baseline_rmse_m']:,.1f} m)."
-            )
-        except Exception as error:
-            progress_bar.empty()
-            st.error(f"Optimization failed: {error}")
-
-    stored_opt = st.session_state.get("opt_drag_result")
-    with opt_cols[3]:
-        rmse_note = f" · RMSE {stored_opt['best_rmse_m']:,.1f} m" if stored_opt is not None else ""
-        st.caption(
-            f"Active: `C_D = {active_c_d:.5g}` · "
-            f"`Area = {active_area:.5g} m²` · "
-            f"`Mass = {active_mass:.5g} kg`{rmse_note}"
-        )
-
-    if stored_opt is not None and isinstance(stored_opt.get("results"), pd.DataFrame):
+    if active_segments:
         with st.expander(
-            f"Top 5 {stored_opt.get('target', 'c_d').upper()} optimization results",
+            f"Active sectional a (Cd) & b (altitude offset m) — {len(active_segments)} maneuver sections",
             expanded=False,
         ):
-            st.dataframe(stored_opt["results"].head(5), hide_index=True, width="stretch")
+            seg_res = st.session_state.get("opt_segment_result")
+            if seg_res is not None:
+                st.caption(
+                    f"Overall stitched RMSE: **{seg_res['overall_rmse_m']:,.1f} m** "
+                    f"(baseline: {seg_res['baseline_rmse_m']:,.1f} m)."
+                )
+            st.dataframe(pd.DataFrame(active_segments), hide_index=True, width="stretch")
 
     alt_source = data.copy()
-    need_resim = not is_default_drag or (
-        resim_window and not is_full_dataset_window and not window_resim_applied
+    need_resim = (
+        not is_default_drag
+        or active_segments is not None
+        or (resim_window and not is_full_dataset_window and not window_resim_applied)
     )
     if need_resim and len(alt_source) >= 2:
         try:
@@ -760,6 +1073,8 @@ def render_altitude(
                 c_d=active_c_d,
                 area=active_area,
                 mass=active_mass,
+                altitude_offset=cfg.CHAMP_ALTITUDE_OFFSET,
+                segment_params=active_segments,
             )
             alt_source["_viewer_x"] = viewer_x.to_numpy()
         except Exception as error:
@@ -857,13 +1172,13 @@ def render_altitude(
         if c in alt_chart_frame.columns
     ]
     if decay_cols:
-        decay_c_d = float(st.session_state.get("opt_decay_c_d", CHAMP_C_D))
-        decay_area = float(st.session_state.get("opt_decay_area", CHAMP_AREA))
-        decay_mass = float(st.session_state.get("opt_decay_mass", CHAMP_MASS))
+        decay_c_d = float(st.session_state.get("opt_decay_c_d", cfg.CHAMP_C_D))
+        decay_area = float(st.session_state.get("opt_decay_area", cfg.CHAMP_AREA))
+        decay_mass = float(st.session_state.get("opt_decay_mass", cfg.CHAMP_MASS))
         decay_is_default = (
-            np.isclose(decay_c_d, CHAMP_C_D)
-            and np.isclose(decay_area, CHAMP_AREA)
-            and np.isclose(decay_mass, CHAMP_MASS)
+            np.isclose(decay_c_d, cfg.CHAMP_C_D)
+            and np.isclose(decay_area, cfg.CHAMP_AREA)
+            and np.isclose(decay_mass, cfg.CHAMP_MASS)
         )
         dc_row = st.columns([1.2, 1.3, 1.1, 2.4])
         with dc_row[0]:
@@ -1019,7 +1334,7 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
                 "C_D",
                 min_value=0.0,
                 max_value=10.0,
-                value=float(st.session_state.get("drag_c_d", CHAMP.C_D)),
+                value=float(st.session_state.get("drag_c_d", cfg.CHAMP.C_D)),
                 step=0.05,
                 format="%.5g",
                 key="drag_c_d",
@@ -1029,7 +1344,7 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
                 "CAX (m²)",
                 min_value=0.0,
                 max_value=10.0,
-                value=float(st.session_state.get("drag_cax", CHAMP.CAX)),
+                value=float(st.session_state.get("drag_cax", cfg.CHAMP.CAX)),
                 step=0.01,
                 format="%.4f",
                 key="drag_cax",
@@ -1039,7 +1354,7 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
                 "CAY (m²)",
                 min_value=0.0,
                 max_value=10.0,
-                value=float(st.session_state.get("drag_cay", CHAMP.CAY)),
+                value=float(st.session_state.get("drag_cay", cfg.CHAMP.CAY)),
                 step=0.01,
                 format="%.4f",
                 key="drag_cay",
@@ -1049,7 +1364,7 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
                 "Mass (kg)",
                 min_value=1.0,
                 max_value=2000.0,
-                value=float(st.session_state.get("drag_mass", CHAMP.MASS)),
+                value=float(st.session_state.get("drag_mass", cfg.CHAMP.MASS)),
                 step=1.0,
                 format="%.1f",
                 key="drag_mass",
@@ -1070,7 +1385,7 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
         with db_cols[1]:
             if st.button("Use Altitude tab C_D", key="btn_drag_sync_cd"):
                 st.session_state["drag_c_d"] = float(
-                    st.session_state.get("opt_champ_c_d", CHAMP_C_D)
+                    st.session_state.get("opt_champ_c_d", cfg.CHAMP_C_D)
                 )
                 st.rerun()
         with db_cols[2]:
@@ -1080,10 +1395,10 @@ def render_drag(data, chart_frame, sampling, axis_is_date, axis_label):
                 st.rerun()
 
     drag_is_default = (
-        np.isclose(drag_c_d, CHAMP.C_D)
-        and np.isclose(drag_cax, CHAMP.CAX)
-        and np.isclose(drag_cay, CHAMP.CAY)
-        and np.isclose(drag_mass, CHAMP.MASS)
+        np.isclose(drag_c_d, cfg.CHAMP.C_D)
+        and np.isclose(drag_cax, cfg.CHAMP.CAX)
+        and np.isclose(drag_cay, cfg.CHAMP.CAY)
+        and np.isclose(drag_mass, cfg.CHAMP.MASS)
     )
     if drag_is_default:
         drag_data = data

@@ -16,9 +16,11 @@ from champ.columns import (
     PERCENTAGE_ERROR_COL,
     PREDICTED_DENSITY_COL,
     PREDICTED_DRAG_COL,
+    SIMULATED_ALTITUDE_COL,
     TIME_COL,
     normalize_columns,
 )
+from champ import config as cfg
 from champ.config import (
     MAX_STATISTICS_PCT_ERROR,
     MAX_VALID_ALTITUDE_M,
@@ -59,7 +61,11 @@ REQUIRED_COLUMNS = [
 ]
 
 
-def run_density_simulation(data: pd.DataFrame) -> pd.DataFrame:
+def run_density_simulation(
+    data: pd.DataFrame,
+    density_scale: float | None = None,
+    density_offset: float | None = None,
+) -> pd.DataFrame:
     """Calculate CH-Therm-2018 predicted densities and errors on processed CHAMP data."""
     data = normalize_columns(data, density_alias=True)
     missing = [col for col in REQUIRED_COLUMNS if col not in data.columns]
@@ -100,6 +106,13 @@ def run_density_simulation(data: pd.DataFrame) -> pd.DataFrame:
         longitude=data[LONGITUDE_COL],
         merging_electric_field=data[MERGING_ELECTRIC_FIELD_COL],
     )
+    active_scale = cfg.DENSITY_SCALE if density_scale is None else float(density_scale)
+    active_offset = cfg.DENSITY_OFFSET if density_offset is None else float(density_offset)
+    base_scale = cfg.FACTORY_DEFAULTS["DENSITY_SCALE"]
+    if not np.isclose(active_scale, base_scale) or not np.isclose(active_offset, 0.0):
+        data[PREDICTED_DENSITY_COL] = (
+            data[PREDICTED_DENSITY_COL] * (active_scale / base_scale) + active_offset
+        )
     data = data.dropna(subset=[PREDICTED_DENSITY_COL]).copy()
     data[ERROR_COL] = data[PREDICTED_DENSITY_COL] - data[OBSERVED_DENSITY_COL]
     data[PERCENTAGE_ERROR_COL] = (data[ERROR_COL] / data[OBSERVED_DENSITY_COL]) * 100
@@ -308,3 +321,72 @@ def _empty_statistics(limit, total_count, *, density):
         max_abs_pct_error=float(limit),
         **dict.fromkeys(metrics, float("nan")),
     )
+
+
+def compute_altitude_statistics(data: pd.DataFrame) -> dict:
+    """Compute validation metrics comparing observed CHAMP altitude against simulated altitude."""
+    if ALTITUDE_COL not in data.columns or SIMULATED_ALTITUDE_COL not in data.columns:
+        return {"count": 0}
+
+    obs_m = pd.to_numeric(data[ALTITUDE_COL], errors="coerce").to_numpy(dtype=float)
+    pred_m = pd.to_numeric(data[SIMULATED_ALTITUDE_COL], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(obs_m) & np.isfinite(pred_m)
+    obs_m = obs_m[valid]
+    pred_m = pred_m[valid]
+    count = int(len(obs_m))
+    if count == 0:
+        return {"count": 0}
+
+    err_m = pred_m - obs_m
+    mean_obs_m = float(np.mean(obs_m))
+    mean_pred_m = float(np.mean(pred_m))
+    bias_m = float(np.mean(err_m))
+    rmse_m = float(np.sqrt(np.mean(err_m**2)))
+    mae_m = float(np.mean(np.abs(err_m)))
+    nonzero = np.abs(obs_m) > 0
+    if np.any(nonzero):
+        pct_err = (err_m[nonzero] / obs_m[nonzero]) * 100.0
+        mape = float(np.mean(np.abs(pct_err)))
+        mpe = float(np.mean(pct_err))
+    else:
+        mape = float("nan")
+        mpe = float("nan")
+    bias_pct = (bias_m / mean_obs_m * 100.0) if mean_obs_m else float("nan")
+
+    if count > 1 and np.std(obs_m) > 0 and np.std(pred_m) > 0:
+        corr = float(np.corrcoef(obs_m, pred_m)[0, 1])
+    else:
+        corr = float("nan")
+
+    ss_res = float(np.sum(err_m**2))
+    ss_tot = float(np.sum((obs_m - mean_obs_m) ** 2))
+    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
+
+    obs_start_km = float(obs_m[0] / 1000.0)
+    obs_end_km = float(obs_m[-1] / 1000.0)
+    pred_start_km = float(pred_m[0] / 1000.0)
+    pred_end_km = float(pred_m[-1] / 1000.0)
+
+    return {
+        "count": count,
+        "mean_obs_km": mean_obs_m / 1000.0,
+        "mean_pred_km": mean_pred_m / 1000.0,
+        "bias_m": bias_m,
+        "bias_km": bias_m / 1000.0,
+        "bias_pct": bias_pct,
+        "rmse_m": rmse_m,
+        "rmse_km": rmse_m / 1000.0,
+        "mae_m": mae_m,
+        "mae_km": mae_m / 1000.0,
+        "mape": mape,
+        "mpe": mpe,
+        "corr": corr,
+        "r2": r2,
+        "obs_start_km": obs_start_km,
+        "obs_end_km": obs_end_km,
+        "obs_decay_km": obs_end_km - obs_start_km,
+        "pred_start_km": pred_start_km,
+        "pred_end_km": pred_end_km,
+        "pred_decay_km": pred_end_km - pred_start_km,
+        "end_error_km": pred_end_km - obs_end_km,
+    }
