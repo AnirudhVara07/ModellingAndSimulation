@@ -1,1 +1,1 @@
-"""CHAMP mission data, physical models and simulation pipeline."""
+"""CHAMP satellite neutral density, drag and orbital decay modelling package."""

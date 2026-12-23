@@ -1,8 +1,11 @@
+"""End-to-end CHAMP data preparation, modelling pipeline, and console summary."""
+
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
+from champ import config as cfg
 from champ.altitude import add_altitude_simulation
 from champ.columns import (
     ALTITUDE_COL,
@@ -14,7 +17,6 @@ from champ.columns import (
     friendly_column_name,
     make_readable_csv,
 )
-from champ import config as cfg
 from champ.config import (
     DEFAULT_COMBINED_FIELDS,
     DEFAULT_DATA_ROOT,
@@ -39,14 +41,14 @@ from champ.simulation import (
 )
 
 
-def progress(percent, stage):
-    """Display completed stages, without estimating solver run time."""
+def progress(percent: int, stage: str) -> None:
+    """Print a simple stage progress bar."""
     filled = percent // 5
     print(f"[{'#' * filled}{'-' * (20 - filled)}] {percent:3d}%  {stage}", flush=True)
 
 
-def select_model_fields(raw):
-    """Keep available model inputs in the same order for CLI and viewer extraction."""
+def select_model_fields(raw: pd.DataFrame) -> pd.DataFrame:
+    """Keep available model inputs in the canonical order for CLI and viewer extraction."""
     return make_readable_csv(raw[[field for field in DEFAULT_COMBINED_FIELDS if field in raw]])
 
 
@@ -75,13 +77,10 @@ def prepare_champ_data(
         or sample_every_seconds is not None
         or not input_csv.is_file()
     )
-
     if not need_extract:
         existing = pd.read_csv(input_csv)
         if has_required_model_columns(existing):
-            print(
-                f"Loaded existing processed CHAMP data from {input_csv.name} ({len(existing):,} rows)."
-            )
+            print(f"Loaded existing processed CHAMP data from {input_csv.name} ({len(existing):,} rows).")
             return existing
         canonical = {friendly_column_name(c) for c in existing.columns}
         missing = [col for col in REQUIRED_COLUMNS if col not in canonical]
@@ -99,27 +98,16 @@ def prepare_champ_data(
     extract_start = start or DEFAULT_START
     extract_end = end or DEFAULT_END
     span_days = (pd.Timestamp(extract_end) - pd.Timestamp(extract_start)).total_seconds() / 86400.0
-    if sample_every_seconds is None:
-        cadence = DEFAULT_MISSION_CADENCE_SECONDS if span_days > SHORT_WINDOW_DAYS else 30
-    else:
-        cadence = sample_every_seconds
-
-    cadence_label = (
-        f"{cadence // 60} min" if cadence >= 60 and cadence % 60 == 0 else f"{cadence} s"
+    cadence = (
+        sample_every_seconds
+        if sample_every_seconds is not None
+        else (DEFAULT_MISSION_CADENCE_SECONDS if span_days > SHORT_WINDOW_DAYS else 30)
     )
-    print(
-        f"Extracting CHAMP ({product}) + NASA OMNI2 data from {extract_start} to {extract_end} "
-        f"(cadence: {cadence_label})..."
+    cadence_label = f"{cadence // 60} min" if cadence >= 60 and cadence % 60 == 0 else f"{cadence} s"
+    print(f"Extracting CHAMP ({product}) + OMNI2 from {extract_start} to {extract_end} (cadence: {cadence_label})...")
+    readable = select_model_fields(
+        extract_champ_data(data_root, extract_start, extract_end, product=product, sample_every_seconds=cadence)
     )
-    extracted = extract_champ_data(
-        data_root,
-        extract_start,
-        extract_end,
-        product=product,
-        sample_every_seconds=cadence,
-    )
-
-    readable = select_model_fields(extracted)
     input_csv.parent.mkdir(parents=True, exist_ok=True)
     readable.to_csv(input_csv, index=False)
     print(f"      Saved {len(readable):,} rows to {input_csv.name}.")
@@ -130,11 +118,11 @@ def run_models(
     processed_data: pd.DataFrame,
     tau: float = DEFAULT_TAU,
     sigma: float = DEFAULT_SIGMA,
-    seed: int = DEFAULT_SEED,
+    seed=DEFAULT_SEED,
     *,
-    show_progress=False,
+    show_progress: bool = False,
 ) -> pd.DataFrame:
-    """Run CH-Therm-2018 density, atmospheric drag, and altitude decay models on CHAMP data."""
+    """Run CH-Therm-2018 density, atmospheric drag, and altitude decay using A_eff(alpha)."""
     if show_progress:
         progress(20, "Density")
     results = run_density_simulation(
@@ -152,8 +140,8 @@ def run_models(
     results = add_drag_columns(
         results,
         c_d=cfg.CHAMP.C_D,
-        cax=cfg.CHAMP.CAX,
-        cay=cfg.CHAMP.CAY,
+        cx=cfg.CHAMP_CX,
+        cy=cfg.CHAMP_CY,
         mass=cfg.CHAMP.MASS,
     )
     if show_progress:
@@ -164,7 +152,8 @@ def run_models(
         sigma=sigma,
         seed=seed,
         c_d=cfg.CHAMP_C_D,
-        area=cfg.CHAMP_AREA,
+        cx=cfg.CHAMP_CX,
+        cy=cfg.CHAMP_CY,
         mass=cfg.CHAMP_MASS,
         altitude_offset=cfg.CHAMP_ALTITUDE_OFFSET,
         segment_params=cfg.CHAMP_SEGMENT_PARAMS,
@@ -173,10 +162,10 @@ def run_models(
 
 
 def summarize_results(results: pd.DataFrame) -> None:
-    """Print a concise summary comparing CHAMP observations and our model outputs."""
+    """Print a concise summary comparing CHAMP observations and model outputs."""
     stats = compute_density_statistics(results, max_abs_pct_error=MAX_STATISTICS_PCT_ERROR)
-
     print("\n=== CHAMP Observations vs Our Model Summary ===")
+    print(f"Effective area     : A_eff = {cfg.CHAMP_CX:.4f}*cos(a) + {cfg.CHAMP_CY:.4f}*sin(a) m²")
     print(f"Rows modelled      : {len(results):,}")
     print(
         f"Stats rows (≤{MAX_STATISTICS_PCT_ERROR:.0f}%) : {stats['used_count']:,} "
@@ -194,9 +183,7 @@ def summarize_results(results: pd.DataFrame) -> None:
     if ALTITUDE_COL in results.columns and SIMULATED_ALTITUDE_COL in results.columns:
         obs_alt = pd.to_numeric(results[ALTITUDE_COL], errors="coerce")
         sim_alt = pd.to_numeric(results[SIMULATED_ALTITUDE_COL], errors="coerce")
-        print(
-            f"CHAMP altitude     : {obs_alt.iloc[0] / 1000:.3f} -> {obs_alt.iloc[-1] / 1000:.3f} km"
-        )
+        print(f"CHAMP altitude     : {obs_alt.iloc[0] / 1000:.3f} -> {obs_alt.iloc[-1] / 1000:.3f} km")
         print(
             f"Model altitude     : {sim_alt.iloc[0] / 1000:.3f} -> {sim_alt.iloc[-1] / 1000:.3f} km "
             f"(decay {(sim_alt.iloc[-1] - sim_alt.iloc[0]):.1f} m)"
@@ -229,7 +216,7 @@ def run_full_pipeline(
     sample_every_seconds: int | None = None,
     tau: float = DEFAULT_TAU,
     sigma: float = DEFAULT_SIGMA,
-    seed: int = DEFAULT_SEED,
+    seed=DEFAULT_SEED,
 ) -> pd.DataFrame:
     """Execute extraction (if needed), density simulation, drag, and altitude decay."""
     progress(0, "Preparing CHAMP data")
@@ -242,7 +229,6 @@ def run_full_pipeline(
         force_extract=force_extract,
         sample_every_seconds=sample_every_seconds,
     )
-
     results = run_models(processed, tau, sigma, seed, show_progress=True)
     progress(90, f"Saving {output_csv.name}")
     output_csv.parent.mkdir(parents=True, exist_ok=True)

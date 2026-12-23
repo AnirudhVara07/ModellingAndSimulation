@@ -73,23 +73,28 @@ def friendly_column_name(name: str) -> str:
 def make_readable_csv(data: pd.DataFrame) -> pd.DataFrame:
     """Return a copy with friendly CSV headings and a separate calendar-date field."""
     output = data.copy()
-    has_date = any(str(column).casefold() == "date" for column in output.columns)
-    time_column = next(
-        (
-            column
-            for column in output.columns
-            if str(column).casefold() in {"time", "date and time", "timestamp"}
-        ),
+    has_date = any(str(col).casefold() == "date" for col in output.columns)
+    time_col = next(
+        (col for col in output.columns if str(col).casefold() in {"time", "date and time", "timestamp"}),
         None,
     )
-    if time_column is not None and not has_date:
-        times = pd.to_datetime(output[time_column], errors="coerce")
+    if time_col is not None and not has_date:
+        times = pd.to_datetime(output[time_col], errors="coerce")
         output.insert(0, "date", times.dt.strftime("%Y-%m-%d"))
-    rename = {name: friendly_column_name(name) for name in output.columns}
-    output.rename(columns=rename, inplace=True)
+    output.rename(columns={name: friendly_column_name(name) for name in output.columns}, inplace=True)
     return output
 
 
+def normalize_columns(frame: pd.DataFrame, *, density_alias: bool = False) -> pd.DataFrame:
+    """Return a copy with canonical headings, optionally mapping 'Observed density'."""
+    renamed = frame.rename(columns=friendly_column_name)
+    alias = FIELD_LABELS["observed_density"]
+    if density_alias and OBSERVED_DENSITY_COL not in renamed and alias in renamed:
+        renamed.rename(columns={alias: OBSERVED_DENSITY_COL}, inplace=True)
+    return renamed
+
+
+# Canonical column name constants.
 TIME_COL = FIELD_LABELS["time"]
 ALTITUDE_COL = FIELD_LABELS["alt"]
 LATITUDE_COL = FIELD_LABELS["lat"]
@@ -104,16 +109,9 @@ ERROR_COL = FIELD_LABELS["density_error"]
 PERCENTAGE_ERROR_COL = FIELD_LABELS["percentage_error"]
 OBSERVED_DRAG_COL = FIELD_LABELS["drag_accel_m_s2"]
 PREDICTED_DRAG_COL = FIELD_LABELS["predicted_drag_accel_m_s2"]
-
 SIMULATED_ALTITUDE_COL = FIELD_LABELS["simulated_altitude"]
 CHAMP_SIMULATED_ALTITUDE_COL = FIELD_LABELS["champ_simulated_altitude"]
 ALTITUDE_ERROR_COL = FIELD_LABELS["altitude_error"]
 
-
-def normalize_columns(frame, *, density_alias=False):
-    """Copy a frame with canonical headings and optionally accept observed-density aliases."""
-    renamed = frame.rename(columns=friendly_column_name)
-    alias = FIELD_LABELS["observed_density"]
-    if density_alias and OBSERVED_DENSITY_COL not in renamed and alias in renamed:
-        renamed.rename(columns={alias: OBSERVED_DENSITY_COL}, inplace=True)
-    return renamed
+POSITION_COLS = (FIELD_LABELS["x_km"], FIELD_LABELS["y_km"], FIELD_LABELS["z_km"])
+VELOCITY_COLS = (FIELD_LABELS["vx_m_s"], FIELD_LABELS["vy_m_s"], FIELD_LABELS["vz_m_s"])

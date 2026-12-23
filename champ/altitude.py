@@ -1,3 +1,11 @@
+"""Orbital altitude decay solver with time-varying effective cross-sectional area.
+
+Uses A_eff(t) = Cx * cos(alpha(t)) + Cy * sin(alpha(t)) computed from SP3
+position/velocity vectors (falling back to Cx when orbit vectors are absent).
+"""
+
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 from scipy.integrate import cumulative_trapezoid, solve_ivp
@@ -8,15 +16,18 @@ from champ.columns import (
     CHAMP_SIMULATED_ALTITUDE_COL,
     LATITUDE_COL,
     OBSERVED_DENSITY_COL,
+    POSITION_COLS,
     PREDICTED_DENSITY_COL,
     SIMULATED_ALTITUDE_COL,
     TIME_COL,
+    VELOCITY_COLS,
     friendly_column_name,
     normalize_columns,
 )
 from champ.config import (
-    CHAMP_AREA,
     CHAMP_C_D,
+    CHAMP_CX,
+    CHAMP_CY,
     CHAMP_INCLINATION,
     CHAMP_MANEUVERS,
     CHAMP_MASS,
@@ -31,6 +42,19 @@ from champ.config import (
     FINAL_ECCENTRICITY,
     INITIAL_ECCENTRICITY,
 )
+from champ.drag import effective_area_components
+
+
+@dataclass
+class AltitudeForcing:
+    """Precomputed time grid, initial height, perturbed density, burns, and airflow angles."""
+
+    times: np.ndarray
+    h0: float
+    density_perturbed: np.ndarray
+    events: list[tuple[float, float]]
+    cos_alpha: np.ndarray
+    sin_alpha: np.ndarray
 
 
 def add_orbital_oscillations(
@@ -50,17 +74,14 @@ def add_orbital_oscillations(
     r_mean_surface = EARTH_EQ_RADIUS * (1.0 - 0.5 * EARTH_FLATTENING * sin2_i)
     a = np.maximum(h_mean + r_mean_surface, 1.0)
 
-    # Mean motion n(t) and J2 apsidal precession omega_dot(t)
     n = np.sqrt(EARTH_MU / a**3)
     omega_dot = (
         0.75 * n * EARTH_J2 * (EARTH_EQ_RADIUS / a) ** 2 * (5.0 * np.cos(inclination) ** 2 - 1.0)
     )
-
     M = m0 + cumulative_trapezoid(n, times, initial=0.0)
     omega = omega0 + cumulative_trapezoid(omega_dot, times, initial=0.0)
     u = omega + M
 
-    # Earth oblateness + J2 short-period perturbation (~18.1 km peak-to-peak for CHAMP)
     dh_oblate_j2_analytic = (
         ((EARTH_J2 * EARTH_EQ_RADIUS**2) / (4.0 * a) - 0.5 * EARTH_EQ_RADIUS * EARTH_FLATTENING)
         * sin2_i
@@ -68,7 +89,6 @@ def add_orbital_oscillations(
     )
 
     if lat_deg is not None:
-        # Use observed latitude where available so oblateness stays phase-locked with CHAMP
         lat_arr = np.asarray(lat_deg, dtype=float)
         sin2_lat = np.sin(np.deg2rad(lat_arr)) ** 2
         dh_oblate_j2_lat = (
@@ -78,85 +98,111 @@ def add_orbital_oscillations(
     else:
         dh_oblate_j2 = dh_oblate_j2_analytic
 
-    # Eccentricity swing (~8 km peak-to-peak at e=FINAL_ECCENTRICITY; ~38 km at e=INITIAL_ECCENTRICITY)
     dh_ecc = -a * eccentricity * np.cos(M)
-
     return h_mean + dh_oblate_j2 + dh_ecc
 
 
-def prepare_altitude_data(data, *density_columns, parsed_times=None):
-    """Select valid UTC samples and retain one row per time in chronological order."""
+def _apply_oscillations(times: np.ndarray, h_mean: np.ndarray, frame: pd.DataFrame) -> np.ndarray:
+    """Apply natural eccentricity relaxation plus WGS84/J2 oscillations."""
+    lat_deg = (
+        pd.to_numeric(frame[LATITUDE_COL], errors="coerce").to_numpy()
+        if LATITUDE_COL in frame.columns
+        else None
+    )
+    e_t = FINAL_ECCENTRICITY + (INITIAL_ECCENTRICITY - FINAL_ECCENTRICITY) * np.exp(
+        -times / (1.5 * 365.25 * 86_400.0)
+    )
+    return add_orbital_oscillations(times, h_mean, eccentricity=e_t, lat_deg=lat_deg)
+
+
+def prepare_altitude_data(data: pd.DataFrame, *density_columns: str, parsed_times=None) -> pd.DataFrame:
+    """Select valid UTC rows in chronological order, preserving optional latitude and orbit vectors."""
     required = [TIME_COL, ALTITUDE_COL, *density_columns]
-    fields = required + ([LATITUDE_COL] if LATITUDE_COL in data else [])
-    data = data[fields].copy()
+    optional = [
+        col for col in (LATITUDE_COL, *POSITION_COLS, *VELOCITY_COLS) if col in data.columns
+    ]
+    subset = data[[*required, *optional]].copy()
     if parsed_times is None:
-        parsed_times = pd.to_datetime(data[TIME_COL], utc=True, errors="coerce").dt.tz_localize(
-            None
-        )
-    data[TIME_COL] = parsed_times
+        parsed_times = pd.to_datetime(subset[TIME_COL], utc=True, errors="coerce").dt.tz_localize(None)
+    subset[TIME_COL] = parsed_times
     for col in required[1:]:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
-    return data.dropna(subset=required).sort_values(TIME_COL).drop_duplicates(subset=TIME_COL)
+        subset[col] = pd.to_numeric(subset[col], errors="coerce")
+    return subset.dropna(subset=required).sort_values(TIME_COL).drop_duplicates(subset=TIME_COL)
 
 
-def log_density_error(time, tau, sigma, initial_error, seed):
-    """Exact Ornstein–Uhlenbeck recurrence on a possibly irregular grid (seconds)."""
+def log_density_error(time, tau: float, sigma: float, initial_error: float, seed) -> np.ndarray:
+    """Exact Ornstein-Uhlenbeck log-density error on an arbitrary time grid (seconds)."""
     if tau <= 0 or sigma < 0:
         raise ValueError("tau must be positive and sigma non-negative")
     rng = np.random.default_rng(seed)
     decay = np.exp(-np.diff(time) / tau)
     std = sigma * np.sqrt(np.maximum(0.0, 1.0 - decay * decay))
     innovations = std * rng.normal(size=len(decay))
-    epsilon = np.empty(len(time))
+    epsilon = np.empty(len(time), dtype=float)
     epsilon[0] = initial_error
     for i in range(len(decay)):
         epsilon[i + 1] = epsilon[i] * decay[i] + innovations[i]
     return epsilon
 
 
-def prepare_forcing(data, density_col, tau, sigma, seed, maneuvers, initial_error=0.0):
-    """Build elapsed seconds, initial height (m), perturbed density (kg/m³) and burns once per run."""
+def prepare_forcing(
+    data: pd.DataFrame,
+    density_col: str,
+    tau: float,
+    sigma: float,
+    seed,
+    maneuvers,
+    initial_error: float = 0.0,
+) -> AltitudeForcing:
+    """Build elapsed seconds, initial height (m), perturbed density, burns, and airflow angles."""
     if len(data) < 2:
         raise ValueError("Need at least two distinct timestamps.")
 
     start_time = data[TIME_COL].iloc[0]
-    times = (data[TIME_COL] - start_time).dt.total_seconds().to_numpy()
-    densities = data[density_col].to_numpy()
-    # Initialize mean altitude over the first day (or first orbit for short runs)
-    # so the simulation does not start biased by a single pole/equator sample.
+    times = (data[TIME_COL] - start_time).dt.total_seconds().to_numpy(dtype=float)
+    densities = data[density_col].to_numpy(dtype=float)
+
     init_window = 86_400.0 if times[-1] >= 86_400.0 else 5_600.0
     first_window = data.loc[times <= init_window, ALTITUDE_COL]
     h0 = float(first_window.mean()) if not first_window.empty else float(data[ALTITUDE_COL].iloc[0])
 
     epsilon = log_density_error(times, tau, sigma, initial_error, seed)
     density_perturbed = densities * np.exp(epsilon)
-    # Collect manual thruster maneuvers falling inside this simulation window
+
     events = []
-    for date_str, delta_h in maneuvers or []:
+    for date_str, delta_h in maneuvers or ():
         t_burn = (pd.Timestamp(date_str) - start_time).total_seconds()
         if 0.0 < t_burn < times[-1]:
             events.append((t_burn, float(delta_h)))
     events.sort(key=lambda item: item[0])
 
-    return times, h0, density_perturbed, events
+    cos_alpha, sin_alpha, _ = effective_area_components(data)
+    return AltitudeForcing(times, h0, density_perturbed, events, cos_alpha, sin_alpha)
 
 
-def integrate_mean_altitude(forcing, c_d, area, mass):
-    """Integrate mean altitude (m) between burns using area in m² and mass in kg."""
-    times, h0, density_perturbed, events = forcing
+def integrate_mean_altitude(
+    forcing: AltitudeForcing,
+    c_d: float,
+    cx: float = CHAMP_CX,
+    mass: float = CHAMP_MASS,
+    *,
+    cy: float = CHAMP_CY,
+) -> np.ndarray:
+    """Integrate mean altitude (m) using A_eff(t) = Cx * cos(alpha) + Cy * sin(alpha)."""
+    times = forcing.times
+    effective_areas = float(cx) * forcing.cos_alpha + float(cy) * forcing.sin_alpha
 
     def dhdt(t, state):
         h = max(state[0], -EARTH_RADIUS + 1.0)
-        rho = np.interp(t, times, density_perturbed)
-        rate = -(c_d * area / mass) * rho * np.sqrt(EARTH_MU * (EARTH_RADIUS + h))
-        return [rate]
+        rho = np.interp(t, times, forcing.density_perturbed)
+        a_eff = np.interp(t, times, effective_areas)
+        return [-(c_d * a_eff / mass) * rho * np.sqrt(EARTH_MU * (EARTH_RADIUS + h))]
 
-    # Integrate segment by segment, applying each manual altitude boost at its burn date
     h_mean = np.empty_like(times, dtype=float)
     t_curr = 0.0
-    h_curr = h0
+    h_curr = forcing.h0
 
-    for t_burn, delta_h in events:
+    for t_burn, delta_h in forcing.events:
         if t_burn > t_curr:
             sol = solve_ivp(dhdt, (t_curr, t_burn), [h_curr], dense_output=True)
             mask = (times >= t_curr) & (times < t_burn)
@@ -174,59 +220,22 @@ def integrate_mean_altitude(forcing, c_d, area, mass):
     return h_mean
 
 
-def solve_altitude(
-    data,
-    density_column=PREDICTED_DENSITY_COL,
-    tau=DEFAULT_TAU,
-    sigma=DEFAULT_SIGMA,
-    initial_error=0.0,
-    seed=DEFAULT_SEED,
-    maneuvers=CHAMP_MANEUVERS,
-    include_oscillations=True,
-    c_d=CHAMP_C_D,
-    area=CHAMP_AREA,
-    mass=CHAMP_MASS,
-    altitude_offset=0.0,
-    segment_params=None,
-):
-    """Return elapsed seconds and altitude in metres, optionally including orbital oscillations."""
-    data = normalize_columns(data)
-    density_col = friendly_column_name(density_column)
-    if density_col not in data and OBSERVED_DENSITY_COL in data:
-        density_col = OBSERVED_DENSITY_COL
-    valid = prepare_altitude_data(data, density_col)
-    return _solve_prepared(
-        valid,
-        density_col,
-        tau,
-        sigma,
-        seed,
-        maneuvers,
-        include_oscillations,
-        c_d,
-        area,
-        mass,
-        initial_error,
-        altitude_offset=altitude_offset,
-        segment_params=segment_params,
-    )
-
-
 def _solve_prepared(
-    data,
-    density_col,
-    tau,
-    sigma,
+    data: pd.DataFrame,
+    density_col: str,
+    tau: float,
+    sigma: float,
     seed,
     maneuvers,
-    include_oscillations,
-    c_d,
-    area,
-    mass,
-    initial_error=0.0,
-    altitude_offset=0.0,
+    include_oscillations: bool,
+    c_d: float,
+    cx: float,
+    cy: float,
+    mass: float,
+    initial_error: float = 0.0,
+    altitude_offset: float = 0.0,
     segment_params=None,
-):
+) -> tuple[np.ndarray, np.ndarray]:
     if segment_params:
         t_series = data[TIME_COL]
         out_times = (t_series - t_series.iloc[0]).dt.total_seconds().to_numpy(dtype=float)
@@ -240,72 +249,86 @@ def _solve_prepared(
             if len(seg_df) < 2:
                 continue
             seg_forcing = prepare_forcing(seg_df, density_col, tau, sigma, seed, (), initial_error)
-            seg_times = seg_forcing[0]
             seg_h_mean = integrate_mean_altitude(
-                seg_forcing,
-                float(seg.get("c_d", c_d)),
-                area,
-                mass,
+                seg_forcing, float(seg.get("c_d", c_d)), cx, mass, cy=cy
             ) + float(seg.get("offset_m", 0.0))
-            if include_oscillations:
-                lat_deg = (
-                    pd.to_numeric(seg_df[LATITUDE_COL], errors="coerce").to_numpy()
-                    if LATITUDE_COL in seg_df.columns
-                    else None
-                )
-                e_t = FINAL_ECCENTRICITY + (INITIAL_ECCENTRICITY - FINAL_ECCENTRICITY) * np.exp(
-                    -seg_times / (1.5 * 365.25 * 86_400.0)
-                )
-                seg_h = add_orbital_oscillations(
-                    seg_times, seg_h_mean, eccentricity=e_t, lat_deg=lat_deg
-                )
-            else:
-                seg_h = seg_h_mean
-            out_heights[mask] = seg_h
+            out_heights[mask] = (
+                _apply_oscillations(seg_forcing.times, seg_h_mean, seg_df)
+                if include_oscillations
+                else seg_h_mean
+            )
             filled = True
         if filled:
             return out_times, out_heights
 
     forcing = prepare_forcing(data, density_col, tau, sigma, seed, maneuvers, initial_error)
-    times = forcing[0]
-    h_mean = integrate_mean_altitude(forcing, c_d, area, mass) + float(altitude_offset)
+    h_mean = integrate_mean_altitude(forcing, c_d, cx, mass, cy=cy) + float(altitude_offset)
     if not include_oscillations:
-        return times, h_mean
-    lat_deg = (
-        pd.to_numeric(data[LATITUDE_COL], errors="coerce").to_numpy()
-        if LATITUDE_COL in data.columns
-        else None
-    )
+        return forcing.times, h_mean
+    return forcing.times, _apply_oscillations(forcing.times, h_mean, data)
 
-    # Natural circularization from early-mission eccentricity toward the ~26 km late band
-    e_t = FINAL_ECCENTRICITY + (INITIAL_ECCENTRICITY - FINAL_ECCENTRICITY) * np.exp(
-        -times / (1.5 * 365.25 * 86_400.0)
-    )
 
-    h_oscillating = add_orbital_oscillations(
-        times,
-        h_mean,
-        eccentricity=e_t,
-        lat_deg=lat_deg,
+def solve_altitude(
+    data: pd.DataFrame,
+    density_column: str = PREDICTED_DENSITY_COL,
+    tau: float = DEFAULT_TAU,
+    sigma: float = DEFAULT_SIGMA,
+    initial_error: float = 0.0,
+    seed=DEFAULT_SEED,
+    maneuvers=CHAMP_MANEUVERS,
+    include_oscillations: bool = True,
+    c_d: float = CHAMP_C_D,
+    area: float | None = None,
+    mass: float = CHAMP_MASS,
+    altitude_offset: float = 0.0,
+    segment_params=None,
+    *,
+    cx: float = CHAMP_CX,
+    cy: float = CHAMP_CY,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return elapsed seconds and simulated altitude (m), optionally with orbital oscillations."""
+    use_cx = float(area if area is not None else cx)
+    normalized = normalize_columns(data)
+    density_col = friendly_column_name(density_column)
+    if density_col not in normalized and OBSERVED_DENSITY_COL in normalized:
+        density_col = OBSERVED_DENSITY_COL
+    valid = prepare_altitude_data(normalized, density_col)
+    return _solve_prepared(
+        valid,
+        density_col,
+        tau,
+        sigma,
+        seed,
+        maneuvers,
+        include_oscillations,
+        c_d,
+        use_cx,
+        float(cy),
+        mass,
+        initial_error=initial_error,
+        altitude_offset=altitude_offset,
+        segment_params=segment_params,
     )
-
-    return times, h_oscillating
 
 
 def add_altitude_simulation(
     data: pd.DataFrame,
     tau: float = DEFAULT_TAU,
     sigma: float = DEFAULT_SIGMA,
-    seed: int = DEFAULT_SEED,
+    seed=DEFAULT_SEED,
     maneuvers=CHAMP_MANEUVERS,
     include_oscillations: bool = True,
     c_d: float = CHAMP_C_D,
-    area: float = CHAMP_AREA,
+    area: float | None = None,
     mass: float = CHAMP_MASS,
     altitude_offset: float = 0.0,
     segment_params=None,
+    *,
+    cx: float = CHAMP_CX,
+    cy: float = CHAMP_CY,
 ) -> pd.DataFrame:
-    """Append simulated altitude columns from model-predicted and CHAMP observed densities."""
+    """Append simulated altitude columns from predicted and CHAMP-observed densities."""
+    use_cx = float(area if area is not None else cx)
     output = normalize_columns(data)
     if TIME_COL not in output.columns or ALTITUDE_COL not in output.columns:
         return output
@@ -329,7 +352,8 @@ def add_altitude_simulation(
             maneuvers,
             include_oscillations,
             c_d,
-            area,
+            use_cx,
+            float(cy),
             mass,
             altitude_offset=use_offset,
             segment_params=use_segments,
@@ -339,7 +363,5 @@ def add_altitude_simulation(
             output[CHAMP_SIMULATED_ALTITUDE_COL] = heights
         else:
             output[SIMULATED_ALTITUDE_COL] = heights
-            output[ALTITUDE_ERROR_COL] = heights - pd.to_numeric(
-                output[ALTITUDE_COL], errors="coerce"
-            )
+            output[ALTITUDE_ERROR_COL] = heights - pd.to_numeric(output[ALTITUDE_COL], errors="coerce")
     return output
